@@ -107,6 +107,33 @@ void ProbePenetration(const Character& character, const View& view) {
                 std::fprintf(stderr, "[pen] handToSkirtCloth=%+.4f (negative = penetrating)\n",
                              (double)bestGap);
             }
+
+            // 腿/臂胶囊 vs 裙面采样点：每段肢体到布面的最小间隙（负 = 穿透）。
+            // 手那条判据已经证明"只看画面分不清遮挡与穿透"，腿同理。
+            {
+                const auto caps = BuildBodyCapsules(character, pw);
+                const auto& sk = character.rig.chains[static_cast<int>(gldx::RigChainKind::Skirt)];
+                const auto& samples = character.chainSurface[static_cast<int>(gldx::RigChainKind::Skirt)];
+                float legGap = 1e9f, armGap = 1e9f;
+                for (const gldx::Capsule& c : caps) {
+                    const bool isHand = std::abs(c.radius - 0.050f) < 1e-4f;
+                    const bool isArm = std::abs(c.radius - 0.048f) < 1e-4f ||
+                                       std::abs(c.radius - 0.042f) < 1e-4f;
+                    if (isHand || isArm) continue;   // 只看腿/躯干那几段
+                    for (const gldx::SurfaceSample& s : samples) {
+                        if (s.joint < 0 || s.joint >= sk.count) continue;
+                        const int b = sk.bones[s.joint];
+                        if (b < 0 || (std::size_t)b >= pw.size()) continue;
+                        const glm::vec3 p = glm::vec3(pw[(std::size_t)b] * glm::vec4(s.offset, 1.0f));
+                        const glm::vec3 q = gldx::ClosestPointOnSegment(c.a, c.b, p);
+                        const float gap = glm::length(p - q) - c.radius - s.radius;
+                        legGap = std::min(legGap, gap);
+                    }
+                }
+                (void)armGap;
+                std::fprintf(stderr, "[pen] bodyToSkirtCloth=%+.4f (negative = penetrating)\n",
+                             (double)legGap);
+            }
     std::fprintf(stderr, "[pen] worst=%.4f\n", (double)worst);
 }
 

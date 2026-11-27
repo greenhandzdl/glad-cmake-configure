@@ -917,14 +917,17 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
         skirtTune.gaitDrive = 2.60f;
         // ---- 胶囊碰撞（布面采样点 vs 身体胶囊，含手）----
         //
-        // 默认**关**，而且是刻意关的：接进来了、能跑、A/A 也是 0 字节，但几何还没调对，
-        // 打开时裙摆会被整圈推进去（见 doc/developer/cloth-collision.md 的失败记录）。
-        // 关着的时候走老的球探针路径，画面与 v1.7.3 逐字节相同。
-        skirtTune.collision = 0;
-        skirtTune.collisionMaxRad = 0.22f;
-        // 实验开关：打开看当前进度。
-        if (const char* cap = std::getenv("GLDX_CAPSULE")) {
-            if (cap[0] == '1') skirtTune.collision = 1;
+        // **默认开**。旧路径（球探针推关节角度）保留在 `collision == 0` 那条分支里，
+        // `GLDX_NOCAPSULE=1` 可以退回去做 A/B。
+        //
+        // 历史：先默认关过一轮，理由是座姿开着碰撞时整个人在画面里变了位置——那是
+        // "链序号当骨骼索引"那个 bug 的连带现象，修掉之后不再出现（见
+        // doc/developer/cloth-collision.md 第 9 节）。
+        skirtTune.collision = 1;
+        skirtTune.collisionMaxRad = 0.45f;   // 每帧单点最大修正；弹簧会把布拉回去，太小压不住
+        // A/B 开关：`GLDX_NOCAPSULE=1` 退回旧的球探针路径（回归对照用）。
+        if (const char* nc = std::getenv("GLDX_NOCAPSULE")) {
+            if (nc[0] == '1') skirtTune.collision = 0;
         }
         t[static_cast<int>(RigChainKind::Skirt)] = skirtTune;
         t[static_cast<int>(RigChainKind::Hair)]  = gldx::ChainTuning{0.13f, 0.970f, 0.18f};

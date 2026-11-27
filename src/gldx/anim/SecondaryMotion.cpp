@@ -440,6 +440,7 @@ void ChainSolver::Solve(const RigProfile::RigChain& chain, std::vector<glm::mat4
         //     每个点都和身体相撞（实测 depth 0.7~1.3 m），整圈裙摆被卷到腰上。
         //  4. **响应**：位置约束直接投影到角度（PBD），不是加进 `target` 再走弹簧。
         if (advance && tuning.collision != 0 && !colliders_.empty()) {
+            const int strandLen = std::max(tuning.strandLength, 1);
             for (const SurfaceSample& s : surface_) {
                 if (s.joint != i) continue;
                 const std::size_t jj = static_cast<std::size_t>(s.joint);
