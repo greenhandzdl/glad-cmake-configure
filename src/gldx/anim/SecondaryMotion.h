@@ -32,6 +32,7 @@
 
 #include <vector>
 
+#include "gldx/anim/ClothCollision.h"
 #include "gldx/anim/RigProfile.h"
 #include "gldx/anim/Skeleton.h"
 
@@ -128,6 +129,27 @@ struct ChainTuning {
      * 角度分配方向（前片跟着前摆的腿往前，后片跟着往后）。代价是它不是能量守恒
      * 的物理，收益是"走路时裙子确实在摆"。
      */
+    /**
+     * 布料-身体碰撞：是否启用**胶囊**碰撞（0 = 关，保持旧行为）。
+     *
+     * 关掉时 `Solve` 仍然跑老的「球探针推关节角度」那条路，所以可以 A/B。
+     * 打开后改为在**布面采样点**上判穿透、并把位置约束折回角度（见 ClothCollision.h）。
+     */
+    int   collision = 0;
+    /**
+     * 布面采样点的半径余量（米）。
+     *
+     * 采样点取的是「被这根骨主导的布面顶点**重心**」，而一片裙摆的外缘比重心更远。
+     * 不加余量时下摆会陷进去一个布料厚度。
+     */
+    float collisionSlack = 0.02f;
+    /**
+     * 单帧最大角度修正（rad）。
+     *
+     * 链是串联的：第 i 节转太多会把第 i+1 节甩出去，而且下一帧的采样点会跳变，
+     * 表现为布面在接触点附近自己抖。0.15~0.25 是稳的范围。
+     */
+    float collisionMaxRad = 0.20f;
     float gaitSwingL = 0.0f;
     float gaitSwingR = 0.0f;
     float gaitDrive  = 0.0f;
@@ -181,6 +203,27 @@ public:
                const ChainTuning& tuning, float dt);
 
     /**
+     * 本帧的**身体碰撞体**（世界空间胶囊）。调用方每帧重建：
+     * 骨骼是会动的，缓存上一帧的胶囊等于用旧身体去撞新布面。
+     */
+    void SetColliders(std::vector<Capsule> capsules) noexcept {
+        colliders_ = std::move(capsules);
+    }
+
+    /**
+     * 每节链骨的**布面采样点**：相对自己骨骼原点的偏移（骨骼局部系，米）与该点的半径余量。
+     *
+     * 这是碰撞检测能不能算对的关键：实测裙摆布面重心相对骨骼原点是 0.19~0.93 m，
+     * 而关节间距只有 0.9~1.1 m —— 在关节上判穿透，位置本身就是错的。
+     * 两条数组都按链下标对齐；短了的部分按「没有采样点」处理（不碰撞）。
+     */
+    void SetSurface(std::vector<glm::vec3> offsets, std::vector<float> radii) noexcept {
+        surfaceOffset_ = std::move(offsets);
+        surfaceRadius_ = std::move(radii);
+    }
+
+    /** 旧接口：球探针（`collision == 0` 时仍然使用）。 */
+    /**
      * Tell the solver where the legs are, so the hem gets pushed outward by them.
      *
      * Without this the skirt only reacts to the ROOT's acceleration (start, turn,
@@ -232,6 +275,11 @@ private:
     glm::vec3              prevRootUp_{0.0f, 1.0f, 0.0f};
     glm::vec3              prevRootVel_{0.0f};
     std::vector<glm::vec3> prevProbePos_;
+    // 胶囊碰撞体与布面采样点（见 SetColliders / SetSurface）。
+    std::vector<Capsule>   colliders_;
+    std::vector<glm::vec3> surfaceOffset_;
+    std::vector<float>     surfaceRadius_;
+
     // Leg sample points for the cloth-vs-leg push, refreshed every frame by the caller.
     std::vector<glm::vec3> legPoints_;
     std::vector<float>     legRadii_;

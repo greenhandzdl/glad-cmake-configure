@@ -427,6 +427,68 @@ void ChainSolver::Solve(const RigProfile::RigChain& chain, std::vector<glm::mat4
             StepSpring(angle_[j].z, omega_[j].z, target.z, tuning.stiffness, tuning.damping, dt);
         }
 
+
+        // ---- 胶囊碰撞：在**布面采样点**上判穿透，位置约束折回角度 ----
+        //
+        // 与上面那段「球探针推关节」的区别有三处，每一处都是原来算错的地方：
+        //
+        //  1. **检测位置**：这里量的是布面点（骨骼世界矩阵 * 静态偏移），不是关节
+        //     原点。实测布面重心离自己骨骼原点 0.19~0.93 m，在关节上判穿透时深度和
+        //     法向都是错的。
+        //  2. **碰撞体**：胶囊（线段+半径）包住整段肢体，而不是球。手尤其明显——
+        //     旧探针对手只有 2 个点、半径 4.8 cm，而手掌本身就接近 9 cm 宽，于是
+        //     手几乎从不推动布面，直接从裙子里穿出去。
+        //  3. **响应**：位置约束直接投影到角度（PBD 的做法），不是加进 `target` 再走
+        //     弹簧。弹簧会给硬约束加上延迟和过冲，退出接触时布面会「追着腿跑」。
+        // `advance` 这道门**必须**有：碰撞是累积投影（`angle_ +=`），冻结后每帧再投影一次
+        // 就会让"冻结姿态"取决于`快照前跑了几帧`——实测 A/A 差 30 万字节。冻结时应当
+        // 保留结算那 600 步解出的状态（那时 `advance` 是 true），而不是继续收敛。
+        if (advance && tuning.collision != 0 && !colliders_.empty() &&
+            j < surfaceOffset_.size()) {
+            const glm::mat4& wm = world[j];
+            const glm::vec3 jointPos(wm[3]);
+            const glm::vec3 surf = glm::vec3(wm * glm::vec4(surfaceOffset_[j], 1.0f));
+            const float slack = (j < surfaceRadius_.size()) ? surfaceRadius_[j] : tuning.collisionSlack;
+            // 取**最深**的那一次而不是累加方向：两个胶囊从相反方向同时压进来时
+            // 累加会互相抵消，布面于是停在被穿过去的位置。
+            float bestDepth = 0.0f;
+            glm::vec3 bestPush(0.0f);
+            for (const Capsule& cap : colliders_) {
+                const CapsuleHit hit = ClothVsCapsule(surf, cap, slack);
+                if (!hit.hit || hit.depth <= bestDepth) continue;
+                bestDepth = hit.depth;
+                bestPush = hit.normal * hit.depth;
+            }
+            if (bestDepth > 0.0f) {
+                const glm::vec3 lever = surf - jointPos;
+                const glm::vec3 corr =
+                    PushToAngularCorrection(lever, bestPush, tuning.collisionMaxRad);
+                // 世界轴的修正折进骨骼局部系：`angle_` 是按局部 X/Y/Z 施加的
+                // （见下面 rot 的构造），所以这里只取旋转部分、去掉单位缩放。
+                const glm::mat3 basis = glm::mat3(wm);
+                const float sx = glm::length(basis[0]);
+                const float sy = glm::length(basis[1]);
+                const float sz = glm::length(basis[2]);
+                if (sx > 1e-6f && sy > 1e-6f && sz > 1e-6f) {
+                    const glm::mat3 rotOnly(basis[0] / sx, basis[1] / sy, basis[2] / sz);
+                    // **必须夹紧**，且夹的是"施加之后"的总角：碰撞修正绕过了
+                    // `StepSpring` 里那道 0.6 rad 的夹紧，而结算循环会跑 600 步 ——
+                    // 每步加一点、没人往回拉，`angle_.y`（yaw）会一路缠上去，
+                    // 画面上整圈裙摆被卷到腰上（实测 A/B 差异 53 万字节里全是这个）。
+                    // 0.6 rad 是既有的一贯上限（见 StepSpring 的注释）。
+                    angle_[j] = glm::clamp(angle_[j] + glm::transpose(rotOnly) * corr,
+                                          glm::vec3(-0.6f), glm::vec3(0.6f));
+                }
+                if (std::getenv("GLDX_COLLDBG") != nullptr) {
+                    static int cn = 0;
+                    if (cn++ % 24 == 0)
+                        std::fprintf(stderr,
+                                     "[colldbg] joint=%d depth=%.4f surf=(%.3f,%.3f,%.3f) corr=%.4f\n",
+                                     i, (double)bestDepth, (double)surf.x, (double)surf.y,
+                                     (double)surf.z, (double)glm::length(corr));
+                }
+            }
+        }
         // Apply as three small rotations in the joint's local frame. Composing small
         // angles is order-dependent in principle; at the 0.6 rad clamp the error is
         // below what a 12-panel skirt resolves, and the alternative (full quaternion

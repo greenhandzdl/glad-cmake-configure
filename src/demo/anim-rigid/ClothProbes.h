@@ -12,6 +12,10 @@
 
 #include <glm/glm.hpp>
 
+// NOTE: 这里**不能** `#include` 引擎头。`gldx::Capsule` 属于命名模块 `gldx`，文本
+// include 会让它在 global module 里再声明一次，报
+// "declaration of 'Capsule' in the global module follows declaration in module gldx"。
+// 包含本头的 TU 已经 `import gldx;`，直接用导入的实体即可（同 HANDOFF 里记的坑）。
 #include "Character.h"
 
 namespace anim {
@@ -87,4 +91,64 @@ inline ClothProbes BuildClothProbes(const Character& character,
     return out;
 }
 
+
+/**
+ * 身体的**胶囊**碰撞体（世界空间），供 `ChainSolver::SetColliders` 使用。
+ *
+ * ## 半径为什么是手写的，而不是从网格统计
+ *
+ * 试过统计：`GLDX_COLLSTAT` 量出的 `大腿 radius90 = 0.91 m` 是假值——这份资产的裙摆顶点
+ * 有一部分直接蒙在 `左足D`/`右足D` 上，所以「被大腿骨主导的顶点」里混进了整圈裙摆；
+ * 而且按「布料骨骼链」过滤**无效**，那些顶点的主导骨就是腿骨本身。前臂的 0.31 同样被
+ * 袖子拉飞。既然网格给不出干净半径，就按仓库的规矩把它当**资产属性**手写，并在
+ * `GLDX_COLLSTAT` 里留下测量值作为量级对照（手写值都落在 radius50 与 radius90 之间）。
+ *
+ * ## 手必须有自己的一段
+ *
+ * 旧探针对手只有「腕 + 肘」两个点、半径 4.8 cm：手掌本身就接近 9 cm 宽，手指还要再
+ * 伸出十来厘米，于是手**几乎从不**推动布面，直接从裙子里穿出去（用户反馈的正是这个）。
+ * 这里给手一段 10 cm 的胶囊，方向沿「肘 → 腕」延长（手套的手指就朝那个方向）。
+ */
+inline std::vector<gldx::Capsule> BuildBodyCapsules(const Character& character,
+                                                    const std::vector<glm::mat4>& world) {
+    std::vector<gldx::Capsule> out;
+    const auto& rig = character.rig;
+    auto pos = [&](int b) { return glm::vec3(world[(std::size_t)b][3]); };
+    auto add = [&](int a, int b, float r) {
+        if (a < 0 || b < 0) return;
+        gldx::Capsule c;
+        c.a = pos(a);
+        c.b = pos(b);
+        c.radius = r;
+        out.push_back(c);
+    };
+    // 躯干：髋 -> 脊椎 -> 胸。半径按 MMD 成人比例（身高 2.1 m 时骨盆半宽约 13 cm）。
+    add(rig.hips, rig.spine, 0.13f);
+    add(rig.spine, rig.chest, 0.12f);
+    for (int sd = 0; sd < gldx::kRigSides; ++sd) {
+        // 腿：大腿根 -> 膝 -> 踝。
+        add(rig.legUp[sd], rig.legLow[sd], 0.085f);
+        add(rig.legLow[sd], rig.foot[sd], 0.060f);
+        // 臂：肩 -> 肘 -> 腕。
+        add(rig.armUp[sd], rig.armLow[sd], 0.048f);
+        add(rig.armLow[sd], rig.hand[sd], 0.042f);
+        // 手：腕 -> 腕 + 10 cm（沿肘->腕的方向）= 掌 + 指。
+        const int bh = rig.hand[sd];
+        const int bl = rig.armLow[sd];
+        if (bh >= 0 && bl >= 0) {
+            const glm::vec3 wrist = pos(bh);
+            const glm::vec3 elbow = pos(bl);
+            const glm::vec3 dir = wrist - elbow;
+            const float len = glm::length(dir);
+            if (len > 1e-5f) {
+                gldx::Capsule hand;
+                hand.a = wrist - dir / len * 0.02f;   // 从腕略往回一点，覆盖手套口
+                hand.b = wrist + dir / len * 0.10f;
+                hand.radius = 0.050f;
+                out.push_back(hand);
+            }
+        }
+    }
+    return out;
+}
 }  // namespace anim

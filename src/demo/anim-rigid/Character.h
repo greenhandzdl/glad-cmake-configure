@@ -207,6 +207,14 @@ struct Character {
     // Per-kind chain parameters. Values are asset properties (how many panels, how
     // soft), so they live here rather than in the engine - same rule as WalkTuning.
     gldx::ChainTuning chainTune[gldx::RigChainKindCount];
+    // 每条链、每一节的**布面采样点**：相对自己骨骼原点的偏移（骨骼局部系，米）与该点
+    // 的半径余量。加载期从网格统计一次（见 Setup.cpp），逐帧只做一次矩阵乘法。
+    //
+    // 这是碰撞检测能不能算对的前提：实测裙摆布面重心相对骨骼原点是 0.19~0.93 m，
+    // 而关节间距只有 0.9~1.1 m——在关节上判穿透，位置本身就已经错了。
+    std::vector<glm::vec3> chainSurfaceOffset[gldx::RigChainKindCount];
+    std::vector<float>     chainSurfaceRadius[gldx::RigChainKindCount];
+
     float gaitSwingL = 0.0f;   // 左膝相对左髋的前向位移（米）
     float gaitSwingR = 0.0f;
     float sitRise    = 0.0f;

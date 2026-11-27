@@ -348,6 +348,69 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
                          (double)(spacing > 1e-5f ? glm::length(meanOff) / spacing : 0.0f));
         }
     }
+
+    // ---- 每条链每节的布面采样点（骨骼局部系）----
+    //
+    // 「布面到底离这根骨头多远」从来没量过，而碰撞检测必须在布面上做。做法是拿被这根骨
+    // **主导**的顶点求重心，换算到骨骼局部系。裙骨只被裙面加权，所以这个统计是干净的
+    // （不像大腿骨：它身上挂着裙摆，`GLDX_COLLSTAT` 里已经踩过）。
+    for (int kind = 0; kind < gldx::RigChainKindCount; ++kind) {
+        const auto& chain = character.rig.chains[kind];
+        character.chainSurfaceOffset[kind].assign((std::size_t)std::max(chain.count, 0),
+                                                  glm::vec3(0.0f));
+        character.chainSurfaceRadius[kind].assign((std::size_t)std::max(chain.count, 0), 0.0f);
+        for (int i = 0; i < chain.count; ++i) {
+            const int b = chain.bones[i];
+            if (b < 0 || (std::size_t)b >= data.skeleton.size()) continue;
+            const glm::mat4 invRest = glm::inverse(data.skeleton.RestWorld(b));
+            glm::vec3 sum(0.0f);
+            std::vector<float> dist;
+            for (const gldx::SkinnedVertex& v : character.probeVerts) {
+                int dom = -1;
+                float best = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    if (v.boneWeight[k] > best) { best = v.boneWeight[k]; dom = (int)v.boneIndex[k]; }
+                }
+                if (dom != b) continue;
+                const glm::vec3 local = glm::vec3(invRest * glm::vec4(glm::vec3(v.position), 1.0f));
+                sum += local;
+                dist.push_back(glm::length(local));
+            }
+            if (dist.empty()) continue;
+            const glm::vec3 mean = sum / (float)dist.size();
+            character.chainSurfaceOffset[kind][(std::size_t)i] = mean;
+            // 半径余量 = 该骨顶点到采样点重心的 p90。采样点只是一个点，而一片裙摆的
+            // 外缘比重心更远；不给余量时下摆会陷进去一个布料厚度。
+            std::vector<float> spread;
+            spread.reserve(dist.size());
+            for (const gldx::SkinnedVertex& v : character.probeVerts) {
+                int dom = -1;
+                float best = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    if (v.boneWeight[k] > best) { best = v.boneWeight[k]; dom = (int)v.boneIndex[k]; }
+                }
+                if (dom != b) continue;
+                const glm::vec3 local = glm::vec3(invRest * glm::vec4(glm::vec3(v.position), 1.0f));
+                spread.push_back(glm::length(local - mean));
+            }
+            if (!spread.empty()) {
+                const std::size_t k = (std::size_t)(0.90f * (float)spread.size());
+                std::nth_element(spread.begin(), spread.begin() + (long)k, spread.end());
+                character.chainSurfaceRadius[kind][(std::size_t)i] = spread[k];
+            }
+        }
+        if (std::getenv("GLDX_COLLSTAT") && chain.count > 0) {
+            float mn = 1e9f, mx = -1e9f, rm = 0.0f;
+            for (int i = 0; i < chain.count; ++i) {
+                const float off = glm::length(character.chainSurfaceOffset[kind][(std::size_t)i]);
+                mn = std::min(mn, off);
+                mx = std::max(mx, off);
+                rm = std::max(rm, character.chainSurfaceRadius[kind][(std::size_t)i]);
+            }
+            std::fprintf(stderr, "[collstat] chain kind=%d joints=%d surfaceOffset %.3f..%.3f m, slack<=%.3f m\n",
+                         kind, chain.count, (double)mn, (double)mx, (double)rm);
+        }
+    }
     if (std::getenv("GLDX_MESHDOM")) {
         for (std::size_t mi = 0; mi < data.meshes.size(); ++mi) {
             const gldx::SkinnedMeshData& mesh = data.meshes[mi];
@@ -786,6 +849,17 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
         skirtTune.probeDrag = 1.10f;
         // 步态驱动（m -> rad）。膝盖前后摆约 ±0.16 m，乘 2.6 得到约 ±0.4 rad 的摆动。
         skirtTune.gaitDrive = 2.60f;
+        // ---- 胶囊碰撞（布面采样点 vs 身体胶囊，含手）----
+        //
+        // 默认**关**，而且是刻意关的：接进来了、能跑、A/A 也是 0 字节，但几何还没调对，
+        // 打开时裙摆会被整圈推进去（见 doc/developer/cloth-collision.md 的失败记录）。
+        // 关着的时候走老的球探针路径，画面与 v1.7.3 逐字节相同。
+        skirtTune.collision = 0;
+        skirtTune.collisionMaxRad = 0.22f;
+        // 实验开关：打开看当前进度。
+        if (const char* cap = std::getenv("GLDX_CAPSULE")) {
+            if (cap[0] == '1') skirtTune.collision = 1;
+        }
         t[static_cast<int>(RigChainKind::Skirt)] = skirtTune;
         t[static_cast<int>(RigChainKind::Hair)]  = gldx::ChainTuning{0.13f, 0.970f, 0.18f};
         t[static_cast<int>(RigChainKind::Tail)]  = gldx::ChainTuning{0.12f, 0.965f, 0.12f};
