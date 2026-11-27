@@ -94,7 +94,9 @@ enum class RigChainKind : int {
     Count,
 };
 
-[[nodiscard]] constexpr int RigChainKindCount = static_cast<int>(RigChainKind::Count);
+// 不加 `[[nodiscard]]`：那个属性只对函数/类型有意义，写在变量上 clang 会报
+// `-Wignored-attributes`。这条告警以前被增量构建盖住了，全量重编才现形。
+constexpr int RigChainKindCount = static_cast<int>(RigChainKind::Count);
 static_assert(kRigSlotCount == 21, "RigSlot 多了/少了成员：同步更新 kRigSlotCount 与遍历");
 
 // "20/20 slots bound" 里的那个 20：步态/蒙皮真正会用到的槽位。spine1 是辅助槽位（躯干中段，

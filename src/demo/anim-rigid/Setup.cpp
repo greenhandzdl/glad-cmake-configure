@@ -244,6 +244,110 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
         }
     }
 
+    // ---- 碰撞建模用的静态统计（一次性，`GLDX_COLLSTAT`） ----
+    //
+    // 已有的"碰撞"是把腿/手当成几个**球**、并且检测的是**骨骼关节点**：布面到底
+    // 离那根骨骼多远、身体每段到底多粗，从来没有量过。胶囊体方案要求这两个量，
+    // 而它们都能从网格本身推出来（顶点位置 + 蒙皮权重），不必手调。
+    //
+    // 这里量两件事：
+    //   · 每根骨骼的"包裹半径"：被它主导的顶点到它绑定原点的距离分位数
+    //     （p50 是典型皮肤厚度，p90 是这段肢体的外缘，max 会被装饰件拉飞）；
+    //   · 裙摆每根骨骼的布面偏移：布面顶点重心相对骨骼原点的位移。现有解算把
+    //     碰撞算在关节上，而这个偏移就是"算错位置"的量级。
+    if (std::getenv("GLDX_COLLSTAT")) {
+        const auto& bones = data.skeleton.bones();
+        // rig 单位 -> 米。下面所有半径/偏移都在 rig 单位里，这个系数是唯一的换算。
+        std::fprintf(stderr, "[collstat] unitScale=%.6f\n",
+                     (double)character.model.unitScale());
+        struct Stat { std::size_t n = 0; std::vector<float> r, rad; glm::vec3 sum{0.0f}; };
+        std::vector<Stat> st(bones.size());
+        // 布料骨骼（裙/发/尾）必须排除：这份资产的裙摆顶点**蒙在大腿骨上**
+        // （AGENTS.md 记过），不排除的话"大腿半径"量到的是裙摆的外缘。
+        std::vector<char> isCloth(bones.size(), 0);
+        for (int kind : {(int)gldx::RigChainKind::Skirt, (int)gldx::RigChainKind::Hair,
+                         (int)gldx::RigChainKind::Tail}) {
+            const auto& ch = character.rig.chains[kind];
+            for (int i = 0; i < ch.count; ++i)
+                if (ch.bones[i] >= 0) isCloth[(std::size_t)ch.bones[i]] = 1;
+        }
+        // 每根骨的"骨轴"：指向它第一个子骨的方向（没有子骨就退回父->自己）。
+        std::vector<glm::vec3> boneAxis(bones.size(), glm::vec3(0.0f, 1.0f, 0.0f));
+        for (std::size_t i = 0; i < bones.size(); ++i) {
+            int child = -1;
+            for (std::size_t c = 0; c < bones.size(); ++c)
+                if (bones[c].parent == (int)i) { child = (int)c; break; }
+            const glm::vec3 o(data.skeleton.RestWorld((int)i)[3]);
+            glm::vec3 dir(0.0f);
+            if (child >= 0) dir = glm::vec3(data.skeleton.RestWorld(child)[3]) - o;
+            if (glm::length(dir) < 1e-4f && bones[i].parent >= 0)
+                dir = o - glm::vec3(data.skeleton.RestWorld(bones[i].parent)[3]);
+            if (glm::length(dir) > 1e-5f) boneAxis[i] = glm::normalize(dir);
+        }
+        for (const gldx::SkinnedVertex& v : character.probeVerts) {
+            int dom = -1;
+            float best = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                if (v.boneWeight[k] > best) { best = v.boneWeight[k]; dom = (int)v.boneIndex[k]; }
+            }
+            if (dom < 0 || (std::size_t)dom >= st.size()) continue;
+            if (isCloth[(std::size_t)dom]) continue;
+            const glm::vec3 d = glm::vec3(v.position) - glm::vec3(data.skeleton.RestWorld(dom)[3]);
+            st[(std::size_t)dom].n++;
+            st[(std::size_t)dom].sum += d;
+            st[(std::size_t)dom].r.push_back(glm::length(d));
+            // 到**骨轴**的垂距才是肢体粗细；到骨骼原点的距离主要反映骨长。
+            const glm::vec3 axis = boneAxis[(std::size_t)dom];
+            st[(std::size_t)dom].rad.push_back(glm::length(d - axis * glm::dot(d, axis)));
+        }
+        auto pct = [](std::vector<float>& a, float p) {
+            if (a.empty()) return 0.0f;
+            const std::size_t k = std::min(a.size() - 1, (std::size_t)(p * (float)a.size()));
+            std::nth_element(a.begin(), a.begin() + (long)k, a.end());
+            return a[k];
+        };
+        auto report = [&](int b, const char* slot) {
+            if (b < 0 || (std::size_t)b >= st.size()) return;
+            Stat& s = st[(std::size_t)b];
+            if (s.n == 0) return;
+            const float a50 = pct(s.rad, 0.50f), a90 = pct(s.rad, 0.90f);
+            const float len = glm::length(s.sum) / (float)std::max<std::size_t>(s.n, 1);
+            std::fprintf(stderr,
+                         "[collstat] %-10s bone %3d '%s' n=%5zu  radius50=%.3f radius90=%.3f  dist=%.3f\n",
+                         slot, b, bones[(std::size_t)b].name.c_str(), s.n, (double)a50,
+                         (double)a90, (double)len);
+        };
+        report(character.rig.hips, "hips");
+        report(character.rig.spine, "spine");
+        report(character.rig.chest, "chest");
+        report(character.rig.head, "head");
+        for (int sd = 0; sd < gldx::kRigSides; ++sd) {
+            const char* side = (sd == 0) ? ".L" : ".R";
+            report(character.rig.legUp[sd], sd == 0 ? "legUp.L" : "legUp.R");
+            report(character.rig.legLow[sd], sd == 0 ? "legLow.L" : "legLow.R");
+            report(character.rig.foot[sd], sd == 0 ? "foot.L" : "foot.R");
+            report(character.rig.armUp[sd], sd == 0 ? "armUp.L" : "armUp.R");
+            report(character.rig.armLow[sd], sd == 0 ? "armLow.L" : "armLow.R");
+            report(character.rig.hand[sd], sd == 0 ? "hand.L" : "hand.R");
+            (void)side;
+        }
+        const auto& sk = character.rig.chains[static_cast<int>(gldx::RigChainKind::Skirt)];
+        for (int i = 0; i < sk.count; ++i) {
+            const int b = sk.bones[i];
+            if (b < 0 || (std::size_t)b >= st.size() || st[(std::size_t)b].n == 0) continue;
+            Stat& s = st[(std::size_t)b];
+            const glm::vec3 meanOff = s.sum / (float)s.n;
+            float spacing = 0.0f;
+            const glm::vec3 origin(data.skeleton.RestWorld(b)[3]);
+            const glm::vec3 parentOrigin = (i > 0)
+                ? glm::vec3(data.skeleton.RestWorld(sk.bones[i - 1])[3]) : origin;
+            spacing = glm::length(origin - parentOrigin);
+            std::fprintf(stderr,
+                         "[collstat] skirt[%2d] bone %3d n=%5zu  surfOff=%.3f  jointSpacing=%.3f  off/spacing=%.2f\n",
+                         i, b, s.n, (double)glm::length(meanOff), (double)spacing,
+                         (double)(spacing > 1e-5f ? glm::length(meanOff) / spacing : 0.0f));
+        }
+    }
     if (std::getenv("GLDX_MESHDOM")) {
         for (std::size_t mi = 0; mi < data.meshes.size(); ++mi) {
             const gldx::SkinnedMeshData& mesh = data.meshes[mi];

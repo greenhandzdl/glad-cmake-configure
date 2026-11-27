@@ -262,6 +262,19 @@ int main(int argc, char** argv) {
                                  {"model", "speed", "fov", "yaw", "pitch", "distance", "freeze-at",
                                   "target-y", "action", "naming", "hide-mat", "only-mat"},
                                  "anim-rigid");
+    // ---- 碰撞几何层的已知答案自检（`GLDX_COLLTEST=1`） ----
+    //
+    // 纯数学、不需要 GL/窗口，所以放在建窗之前：CI 上也能跑，失败会当场点名是哪一条。
+    if (std::getenv("GLDX_COLLTEST")) {
+        const std::string fail = gldx::ClothCollisionSelfTest();
+        if (fail.empty()) {
+            std::fprintf(stderr, "[colltest] all cases passed\n");
+        } else {
+            std::fprintf(stderr, "[colltest] FAILED:\n%s", fail.c_str());
+            return 1;
+        }
+    }
+
     if (flags.wantsHelp()) {
         flags.printUsage();
         return 0;
