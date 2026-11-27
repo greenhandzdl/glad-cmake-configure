@@ -212,8 +212,7 @@ struct Character {
     //
     // 这是碰撞检测能不能算对的前提：实测裙摆布面重心相对骨骼原点是 0.19~0.93 m，
     // 而关节间距只有 0.9~1.1 m——在关节上判穿透，位置本身就已经错了。
-    std::vector<glm::vec3> chainSurfaceOffset[gldx::RigChainKindCount];
-    std::vector<float>     chainSurfaceRadius[gldx::RigChainKindCount];
+    std::vector<gldx::SurfaceSample> chainSurface[gldx::RigChainKindCount];
 
     float gaitSwingL = 0.0f;   // 左膝相对左髋的前向位移（米）
     float gaitSwingR = 0.0f;

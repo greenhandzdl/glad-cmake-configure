@@ -38,6 +38,20 @@
 
 namespace gldx {
 
+
+/**
+ * 一个布面采样点。
+ *
+ * 为什么是「一根骨多个点」而不是「一根骨一个点」：一根裙骨负责的布面是一片**斑块**
+ * （实测该骨顶点到斑块重心的散布 p90 可达 0.3 m 以上）。用「一个点 + 大半径」去代表
+ * 这片斑块是错的——半径一旦取成斑块尺寸，它就会和整具身体相撞（实测穿透 0.7~1.3 m，
+ * 而大腿半径只有 0.085 m）。正确做法是**多个小点**铺在斑块上，每点半径只是布料厚度。
+ */
+struct SurfaceSample {
+    int       joint  = 0;      // 属于链上第几节（`chain[joint]` 给骨骼）
+    glm::vec3 offset{0.0f};    // 相对该骨骼原点的偏移，**骨骼局部系**（米）
+    float     radius = 0.02f;  // 该点的布料余量（米），取布料厚度量级
+};
 /**
  * 一条链的物理参数。
  *
@@ -217,9 +231,8 @@ public:
      * 而关节间距只有 0.9~1.1 m —— 在关节上判穿透，位置本身就是错的。
      * 两条数组都按链下标对齐；短了的部分按「没有采样点」处理（不碰撞）。
      */
-    void SetSurface(std::vector<glm::vec3> offsets, std::vector<float> radii) noexcept {
-        surfaceOffset_ = std::move(offsets);
-        surfaceRadius_ = std::move(radii);
+    void SetSurface(std::vector<SurfaceSample> samples) noexcept {
+        surface_ = std::move(samples);
     }
 
     /** 旧接口：球探针（`collision == 0` 时仍然使用）。 */
@@ -276,9 +289,8 @@ private:
     glm::vec3              prevRootVel_{0.0f};
     std::vector<glm::vec3> prevProbePos_;
     // 胶囊碰撞体与布面采样点（见 SetColliders / SetSurface）。
-    std::vector<Capsule>   colliders_;
-    std::vector<glm::vec3> surfaceOffset_;
-    std::vector<float>     surfaceRadius_;
+    std::vector<Capsule>       colliders_;
+    std::vector<SurfaceSample> surface_;
 
     // Leg sample points for the cloth-vs-leg push, refreshed every frame by the caller.
     std::vector<glm::vec3> legPoints_;

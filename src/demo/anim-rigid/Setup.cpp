@@ -349,66 +349,132 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
         }
     }
 
-    // ---- 每条链每节的布面采样点（骨骼局部系）----
+    // ---- 每条链每节的**布面采样点**（骨骼局部系）----
     //
-    // 「布面到底离这根骨头多远」从来没量过，而碰撞检测必须在布面上做。做法是拿被这根骨
-    // **主导**的顶点求重心，换算到骨骼局部系。裙骨只被裙面加权，所以这个统计是干净的
-    // （不像大腿骨：它身上挂着裙摆，`GLDX_COLLSTAT` 里已经踩过）。
-    for (int kind = 0; kind < gldx::RigChainKindCount; ++kind) {
-        const auto& chain = character.rig.chains[kind];
-        character.chainSurfaceOffset[kind].assign((std::size_t)std::max(chain.count, 0),
-                                                  glm::vec3(0.0f));
-        character.chainSurfaceRadius[kind].assign((std::size_t)std::max(chain.count, 0), 0.0f);
-        for (int i = 0; i < chain.count; ++i) {
-            const int b = chain.bones[i];
-            if (b < 0 || (std::size_t)b >= data.skeleton.size()) continue;
-            const glm::mat4 invRest = glm::inverse(data.skeleton.RestWorld(b));
-            glm::vec3 sum(0.0f);
-            std::vector<float> dist;
-            for (const gldx::SkinnedVertex& v : character.probeVerts) {
-                int dom = -1;
-                float best = 0.0f;
-                for (int k = 0; k < 4; ++k) {
-                    if (v.boneWeight[k] > best) { best = v.boneWeight[k]; dom = (int)v.boneIndex[k]; }
-                }
-                if (dom != b) continue;
-                const glm::vec3 local = glm::vec3(invRest * glm::vec4(glm::vec3(v.position), 1.0f));
-                sum += local;
-                dist.push_back(glm::length(local));
-            }
-            if (dist.empty()) continue;
-            const glm::vec3 mean = sum / (float)dist.size();
-            character.chainSurfaceOffset[kind][(std::size_t)i] = mean;
-            // 半径余量 = 该骨顶点到采样点重心的 p90。采样点只是一个点，而一片裙摆的
-            // 外缘比重心更远；不给余量时下摆会陷进去一个布料厚度。
-            std::vector<float> spread;
-            spread.reserve(dist.size());
-            for (const gldx::SkinnedVertex& v : character.probeVerts) {
-                int dom = -1;
-                float best = 0.0f;
-                for (int k = 0; k < 4; ++k) {
-                    if (v.boneWeight[k] > best) { best = v.boneWeight[k]; dom = (int)v.boneIndex[k]; }
-                }
-                if (dom != b) continue;
-                const glm::vec3 local = glm::vec3(invRest * glm::vec4(glm::vec3(v.position), 1.0f));
-                spread.push_back(glm::length(local - mean));
-            }
-            if (!spread.empty()) {
-                const std::size_t k = (std::size_t)(0.90f * (float)spread.size());
-                std::nth_element(spread.begin(), spread.begin() + (long)k, spread.end());
-                character.chainSurfaceRadius[kind][(std::size_t)i] = spread[k];
+    // 两个坑都已经踩过，别再重走：
+    //
+    // ① **不能用 `probeVerts`**（它按 `total/20000` 抽稀过）：实测每根裙骨只剩 4~5 个
+    //    样本，k-means 聚出来的"簇"是乱的（|off| 到 2.3 m，而裙片只有 0.4 m 长）。
+    //    必须用**完整网格** —— 这里在 `model.Upload(std::move(data))` 之前跑，所以 `data`
+    //    还在手上。
+    // ② **不能按"主导骨"分组**：这份资产的裙摆顶点跨骨分布很散，一根裙骨的顶点在空间
+    //    上横跨整圈裙摆。正确的语义是「这根骨负责空间上离它最近的那片布」，所以还要按
+    //    点到此骨**骨段**的距离筛一遍。
+    //
+    // 每根骨铺多个小点（点数按斑块大小自适应），每点半径只是**布料厚度**；早期版本
+    // 用"一个点 + 斑块尺寸做半径"，结果每个点都和身体相撞（depth 0.7~1.3 m）
+    // 把整圈裙摆卷到了腰上。
+    constexpr int   kMaxSamplesPerJoint = 9;
+    constexpr float kSampleCellSize     = 0.07f;   // 7 cm 一格：手掌/裙面都在这个量级
+    constexpr float kClothThickness     = 0.02f;
+    constexpr float kPatchReach         = 0.35f;   // 一根骨负责的布面范围上限
+    {
+        // 骨索引 -> (kind, joint)。一次建表，避免对每根骨都扫一遍全网格。
+        std::vector<std::pair<int, int>> chainOf(data.skeleton.size(), {-1, -1});
+        for (int kind = 0; kind < gldx::RigChainKindCount; ++kind) {
+            const auto& chain = character.rig.chains[kind];
+            character.chainSurface[kind].clear();
+            for (int i = 0; i < chain.count; ++i) {
+                const int b = chain.bones[i];
+                if (b >= 0 && (std::size_t)b < chainOf.size()) chainOf[(std::size_t)b] = {kind, i};
             }
         }
-        if (std::getenv("GLDX_COLLSTAT") && chain.count > 0) {
-            float mn = 1e9f, mx = -1e9f, rm = 0.0f;
-            for (int i = 0; i < chain.count; ++i) {
-                const float off = glm::length(character.chainSurfaceOffset[kind][(std::size_t)i]);
-                mn = std::min(mn, off);
-                mx = std::max(mx, off);
-                rm = std::max(rm, character.chainSurfaceRadius[kind][(std::size_t)i]);
+        // 每根链骨的候选顶点（bind 空间），一次遍历全量顶点建桶。
+        std::vector<std::vector<glm::vec3>> bucket(data.skeleton.size());
+        for (const gldx::SkinnedMeshData& mesh : data.meshes) {
+            for (const gldx::SkinnedVertex& v : mesh.vertices) {
+                for (int k = 0; k < 4; ++k) {
+                    if (v.boneWeight[k] <= 0.05f) continue;
+                    const std::size_t bi = v.boneIndex[k];
+                    if (bi >= bucket.size()) continue;
+                    if (chainOf[bi].first < 0) continue;   // 不是链骨
+                    bucket[bi].push_back(glm::vec3(v.position));
+                }
             }
-            std::fprintf(stderr, "[collstat] chain kind=%d joints=%d surfaceOffset %.3f..%.3f m, slack<=%.3f m\n",
-                         kind, chain.count, (double)mn, (double)mx, (double)rm);
+        }
+        for (int kind = 0; kind < gldx::RigChainKindCount; ++kind) {
+            const auto& chain = character.rig.chains[kind];
+            auto& samples = character.chainSurface[kind];
+            for (int i = 0; i < chain.count; ++i) {
+                const int b = chain.bones[i];
+                if (b < 0 || (std::size_t)b >= data.skeleton.size()) continue;
+                if (bucket[(std::size_t)b].empty()) continue;
+                const glm::mat4& restWorld = data.skeleton.RestWorld(b);
+                const glm::mat4 invRest = glm::inverse(restWorld);
+                // 这根骨的骨段（bind 空间）：自己 -> 第一个子骨。
+                glm::vec3 segA(restWorld[3]);
+                glm::vec3 segB = segA + glm::normalize(glm::vec3(restWorld[0])) * 0.15f;
+                {
+                    int child = -1;
+                    for (std::size_t c = 0; c < data.skeleton.size(); ++c)
+                        if (data.skeleton.bones()[c].parent == b) { child = (int)c; break; }
+                    if (child >= 0) segB = glm::vec3(data.skeleton.RestWorld(child)[3]);
+                    if (glm::length(segB - segA) < 1e-4f)
+                        segB = segA + glm::normalize(glm::vec3(restWorld[0])) * 0.15f;
+                }
+                // 按到骨段的距离筛出这一片，再换成骨骼局部系。
+                std::vector<glm::vec3> pts;
+                pts.reserve(bucket[(std::size_t)b].size());
+                for (const glm::vec3& wp : bucket[(std::size_t)b]) {
+                    if (glm::length(wp - gldx::ClosestPointOnSegment(segA, segB, wp)) > kPatchReach)
+                        continue;
+                    pts.push_back(glm::vec3(invRest * glm::vec4(wp, 1.0f)));
+                }
+                if (pts.empty()) continue;
+                // 斑块尺寸决定切几块。
+                glm::vec3 lo = pts[0], hi = pts[0];
+                for (const glm::vec3& p : pts) { lo = glm::min(lo, p); hi = glm::max(hi, p); }
+                const float diag = glm::length(hi - lo);
+                const float cells = std::max(1.0f, diag / kSampleCellSize);
+                const int want = std::clamp((int)std::ceil(std::sqrt(cells)), 1, kMaxSamplesPerJoint);
+                // k-means（固定迭代次数，初值按顶点序均匀取，结果与运行次数无关）。
+                std::vector<glm::vec3> c((std::size_t)want);
+                for (int k = 0; k < want; ++k)
+                    c[(std::size_t)k] = pts[(std::size_t)((float)k / (float)want * (float)pts.size()) % pts.size()];
+                for (int iter = 0; iter < 8; ++iter) {
+                    std::vector<glm::vec3> sum((std::size_t)want, glm::vec3(0.0f));
+                    std::vector<int> cnt((std::size_t)want, 0);
+                    for (const glm::vec3& p : pts) {
+                        int bi = 0;
+                        float bd = 1e9f;
+                        for (int k = 0; k < want; ++k) {
+                            const float d = glm::dot(p - c[(std::size_t)k], p - c[(std::size_t)k]);
+                            if (d < bd) { bd = d; bi = k; }
+                        }
+                        sum[(std::size_t)bi] += p;
+                        cnt[(std::size_t)bi]++;
+                    }
+                    for (int k = 0; k < want; ++k)
+                        if (cnt[(std::size_t)k] > 0)
+                            c[(std::size_t)k] = sum[(std::size_t)k] / (float)cnt[(std::size_t)k];
+                }
+                for (int k = 0; k < want; ++k) {
+                    gldx::SurfaceSample s;
+                    s.joint  = i;
+                    s.offset = c[(std::size_t)k];
+                    s.radius = kClothThickness;
+                    samples.push_back(s);
+                }
+                if (std::getenv("GLDX_SURFDBG"))
+                    std::fprintf(stderr,
+                                 "[surfdbg] k=%d i=%2d bone=%3d pts=%5zu want=%d maxOff=%.3f\n",
+                                 kind, i, b, pts.size(), want,
+                                 (double)glm::length(glm::max(glm::abs(c[0]), glm::abs(c[(std::size_t)(want - 1)]))));
+            }
+            if (std::getenv("GLDX_COLLSTAT") && chain.count > 0) {
+                float mn = 1e9f, mx = -1e9f;
+                for (const gldx::SurfaceSample& s : character.chainSurface[kind]) {
+                    const float o = glm::length(s.offset);
+                    mn = std::min(mn, o);
+                    mx = std::max(mx, o);
+                }
+                std::fprintf(stderr,
+                             "[collstat] chain kind=%d joints=%d samples=%zu  off %.3f..%.3f m (cloth=%.3f)\n",
+                             kind, chain.count, character.chainSurface[kind].size(),
+                             character.chainSurface[kind].empty() ? 0.0 : (double)mn,
+                             character.chainSurface[kind].empty() ? 0.0 : (double)mx,
+                             (double)kClothThickness);
+            }
         }
     }
     if (std::getenv("GLDX_MESHDOM")) {

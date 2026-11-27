@@ -1021,8 +1021,7 @@ int main(int argc, char** argv) {
                                 // 胶囊碰撞：布面采样点 + 身体胶囊（含**手**那一段）。
                                 // 与上面球探针并存，靠 `tuning.collision` 切换，便于 A/B。
                                 character.chainSolvers[ci].SetColliders(BuildBodyCapsules(character, smWorldSettle));
-                                character.chainSolvers[ci].SetSurface(character.chainSurfaceOffset[ci],
-                                                                      character.chainSurfaceRadius[ci]);
+                                character.chainSolvers[ci].SetSurface(character.chainSurface[ci]);
                                 character.chainSolvers[ci].SetLegProbes(sp.legs, sp.legRadius);
                                 for (std::size_t pi = 0; pi < sp.legRadii.size(); ++pi)
                                     character.chainSolvers[ci].AddProbes({sp.legs[pi]}, sp.legRadii[pi]);
@@ -1126,8 +1125,7 @@ int main(int argc, char** argv) {
                     if (kind == gldx::RigChainKind::Skirt) {
                     // 胶囊碰撞：布面采样点 + 身体胶囊（含**手**那一段）。
                     character.chainSolvers[ci].SetColliders(BuildBodyCapsules(character, smWorld));
-                    character.chainSolvers[ci].SetSurface(character.chainSurfaceOffset[ci],
-                                                          character.chainSurfaceRadius[ci]);
+                    character.chainSolvers[ci].SetSurface(character.chainSurface[ci]);
                         character.chainSolvers[ci].SetLegProbes(legPts, legRadius);
                         for (std::size_t pi = 0; pi < legRads.size(); ++pi)
                             character.chainSolvers[ci].AddProbes({legPts[pi]}, legRads[pi]);

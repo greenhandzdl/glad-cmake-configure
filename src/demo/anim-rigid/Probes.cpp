@@ -2,6 +2,7 @@
 import gldx;
 
 #include "Probes.h"
+#include "ClothProbes.h"
 
 #include <cmath>
 #include <cstddef>
@@ -80,6 +81,32 @@ void ProbePenetration(const Character& character, const View& view) {
         }
         std::fprintf(stderr, "[pen] handToThighAxis=%.4f\n", (double)hd);
     }
+
+            // 手胶囊 vs 裙面采样点：**真实**的穿透深度（负值 = 真的插进去了）。
+            //
+            // 这条判据存在的原因：只看画面分不清「手在后面被布挡住」和「手插进布里」。
+            // 而解算是否该反应，取决于后者。所以量出「手胶囊表面到最近布面点」的间隙。
+            {
+                const auto caps = BuildBodyCapsules(character, pw);
+                const auto& sk = character.rig.chains[static_cast<int>(gldx::RigChainKind::Skirt)];
+                const auto& samples = character.chainSurface[static_cast<int>(gldx::RigChainKind::Skirt)];
+                float bestGap = 1e9f;
+                for (const gldx::Capsule& c : caps) {
+                    // 手胶囊的判据：半径 0.05（BuildBodyCapsules 里手就是这一档）。
+                    if (std::abs(c.radius - 0.050f) > 1e-4f) continue;
+                    for (const gldx::SurfaceSample& s : samples) {
+                        if (s.joint < 0 || s.joint >= sk.count) continue;
+                        const int b = sk.bones[s.joint];
+                        if (b < 0 || (std::size_t)b >= pw.size()) continue;
+                        const glm::vec3 p = glm::vec3(pw[(std::size_t)b] * glm::vec4(s.offset, 1.0f));
+                        const glm::vec3 q = gldx::ClosestPointOnSegment(c.a, c.b, p);
+                        const float gap = glm::length(p - q) - c.radius - s.radius;
+                        bestGap = std::min(bestGap, gap);
+                    }
+                }
+                std::fprintf(stderr, "[pen] handToSkirtCloth=%+.4f (negative = penetrating)\n",
+                             (double)bestGap);
+            }
     std::fprintf(stderr, "[pen] worst=%.4f\n", (double)worst);
 }
 

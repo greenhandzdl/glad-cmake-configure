@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdlib>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -135,7 +136,11 @@ inline std::vector<gldx::Capsule> BuildBodyCapsules(const Character& character,
         // 手：腕 -> 腕 + 10 cm（沿肘->腕的方向）= 掌 + 指。
         const int bh = rig.hand[sd];
         const int bl = rig.armLow[sd];
-        if (bh >= 0 && bl >= 0) {
+        // `GLDX_NOHAND=1`：只关掉**手**的碰撞体，用来验证“手到底有没有推动布”。
+        // 与全开对比，差值非零才说明手真的在起作用（否则就是只做了腿）。
+        const bool wantHand = std::getenv("GLDX_NOHAND") == nullptr ||
+                              std::getenv("GLDX_NOHAND")[0] != '1';
+        if (wantHand && bh >= 0 && bl >= 0) {
             const glm::vec3 wrist = pos(bh);
             const glm::vec3 elbow = pos(bl);
             const glm::vec3 dir = wrist - elbow;
