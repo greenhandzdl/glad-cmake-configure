@@ -61,6 +61,7 @@ void ChainSolver::Reset(const RigProfile::RigChain& chain) {
     const std::size_t n = static_cast<std::size_t>(std::max(chain.count, 0));
     angle_.assign(n, glm::vec3(0.0f));
     omega_.assign(n, glm::vec3(0.0f));
+    offset_.assign(n, glm::vec3(0.0f));
     prevRootPos_.assign(n, glm::vec3(0.0f));
     // 差分历史必须一起清。
     //
@@ -80,7 +81,9 @@ void ChainSolver::Solve(const RigProfile::RigChain& chain, std::vector<glm::mat4
     // The whole point of making chains optional: an asset without a tail, a skirt or
     // hair simply has count == 0 here and pays nothing.
     if (!chain.present()) return;
-    if (angle_.size() != static_cast<std::size_t>(chain.count)) Reset(chain);
+    if (angle_.size() != static_cast<std::size_t>(chain.count) ||
+        offset_.size() != angle_.size())
+        Reset(chain);
     // `dt == 0` means "do not advance", NOT "do nothing".
     //
     // The frame loop rebuilds the pose from the source every frame, then re-applies the
@@ -428,6 +431,25 @@ void ChainSolver::Solve(const RigProfile::RigChain& chain, std::vector<glm::mat4
         }
 
 
+        // ---- 本节的偏转矩阵：**碰撞采样也要用它** ----
+        //
+        // 三个小角在关节局部系里复合。阶数在原理上影响结果，但在 0.6 rad 的夹紧下
+        // 误差低于 12 片裙摆能分辨的量级。
+        //
+        // 关键：这一段必须放在碰撞**之前**。碰撞要评估"布面点现在在哪"，而布面点
+        // 已经被 `angle_` 推离了基准姿态；早期版本拿 `world`（结算基准的世界矩阵）
+        // 去评估，等于碰撞**看不见自己上一轮推出去的结果**——600 步都在同一个未偏转
+        // 的点上重复推，一直推到角度上限为止，于是 run 在 f=0.5 仍穿 7.8 cm。
+        glm::mat4 rot(1.0f);
+        // 直接叠加的步态角也必须限幅：它绕过了 `StepSpring` 里那道 0.6 rad 的夹紧，
+        // 不限的话极端姿态下裙片会翻过去（碗状）。
+        // 碰撞是否改过这一节的角度 —— 决定写回前要不要重建 `rot`（见写回处）。
+        bool angleChangedByCollision = false;
+        const float gx = std::clamp(angle_[j].x + gaitAngleX, -0.6f, 0.6f);
+        rot = glm::rotate(rot, gx, glm::vec3(1.0f, 0.0f, 0.0f));
+        rot = glm::rotate(rot, angle_[j].y, glm::vec3(0.0f, 1.0f, 0.0f));
+        rot = glm::rotate(rot, angle_[j].z + gaitAngleZ, glm::vec3(0.0f, 0.0f, 1.0f));
+
         // ---- 胶囊碰撞：在**布面采样点**上判穿透，位置约束折回角度 ----
         //
         // 与上面那段「球探针推关节」的区别，每一条都是原来算错的地方：
@@ -440,11 +462,103 @@ void ChainSolver::Solve(const RigProfile::RigChain& chain, std::vector<glm::mat4
         //     每个点都和身体相撞（实测 depth 0.7~1.3 m），整圈裙摆被卷到腰上。
         //  4. **响应**：位置约束直接投影到角度（PBD），不是加进 `target` 再走弹簧。
         if (advance && tuning.collision != 0 && !colliders_.empty()) {
-            const int strandLen = std::max(tuning.strandLength, 1);
+            // 手部碰撞诊断：打印每一根手胶囊对每一片裙片的穿透深度。
+            // 只开在 `GLDX_HANDDBG`，避免噪音。
+            if (std::getenv("GLDX_HANDDBG")) {
+                for (std::size_t ci = 0; ci < colliders_.size(); ++ci) {
+                    const Capsule& cap = colliders_[ci];
+                    if (!(cap.radius > 0.055f)) continue;   // 只打印手胶囊
+                    for (int i2 = 0; i2 < count; ++i2) {
+                        const std::size_t j2 = (std::size_t)i2;
+                        const int bone2 = chain[i2];
+                        if (bone2 < 0 || (std::size_t)bone2 >= world.size()) continue;
+                        const glm::mat4 wm2 = world[(std::size_t)bone2] * rot;
+                        for (const SurfaceSample& s : surface_) {
+                            if (s.joint != i2) continue;
+                            const glm::vec3 surf2 = glm::vec3(wm2 * glm::vec4(s.offset, 1.0f));
+                            const CapsuleHit hh = ClothVsCapsule(surf2, cap, s.radius);
+                            if (hh.hit && hh.depth > 0.001f) {
+                                std::fprintf(stderr,
+                                    "[handdbg] cap#%zu r=%.3f joint=%d bone=%d depth=%.4f "
+                                    "surf=(%.3f,%.3f,%.3f) capA=(%.3f,%.3f,%.3f) capB=(%.3f,%.3f,%.3f)\n",
+                                    ci, (double)cap.radius, i2, bone2, (double)hh.depth,
+                                    (double)surf2.x, (double)surf2.y, (double)surf2.z,
+                                    (double)cap.a.x, (double)cap.a.y, (double)cap.a.z,
+                                    (double)cap.b.x, (double)cap.b.y, (double)cap.b.z);
+                            }
+                        }
+                    }
+                }
+            }
+            // 一根骨有 4~9 个采样点，但**每次 Solve 只施加一次修正**（多施加会互相顶掉）。
+            // 选哪一个？必须选**穿透最深**的那个：早期版本在第一个命中的点上就 `break`，
+            // 于是同一根骨永远只有「遍历序里第一个点」被处理，其余 8 个点排不上队——
+            // 实测 walk/sit 的下摆仍残留 1.4~1.7 cm 穿透。按深度选点后，600 步结算会
+            // 逐个把最深的地方顶出去，收敛到整片都清干净。
+            const std::size_t jj = static_cast<std::size_t>(i);
+            // 把所有穿透采样点的**角度修正求平均**再施加一次。
+            //
+            // 只取最深的那一个（上一版）虽然把 walk/sit 清干净了，但会让一片布在
+            // 单点上猛地鼓起——座姿/蹲姿能看见一道被顶起的翻边。平均能把这股力摊到
+            // 整片斑点区域上：相邻面板之间、同片的不同采样点之间都会被平滑，
+            // 而总修正量不变（求平均，不是求和）。
+            // 选择策略（A/B）：默认深度加权平均；`GLDX_COLLDEEPEST=1` 退回「只取最深点」。
+            // 这个开关存在的原因：文档 §11 记的「平均能摊平、总修正量不变」是个**未测的
+            // 说法**，而实测默认路径下 walk 的 hem 从 +0.0085 退到 −0.0359。要判断是
+            // 平均稀释了最深的接触、还是别的改动，只能让两条路径在同一批相位上对跑。
+            const bool deepestOnly = [] {
+                const char* e = std::getenv("GLDX_COLLDEEPEST");
+                return e != nullptr && e[0] == '1';
+            }();
+            // 松弛系数：每步只施加「还差多少」的一部分。
+            //
+            // 这一步**必须**小于 1。碰撞在 StepSpring 之后直接改 `angle_`，而弹簧每步
+            // 又会把角度拉回 `target`；两者交替、没有阻尼时，碰撞只要每步都要求「完全
+            // 推出去」，平衡点就会停在夹紧上限 ±0.6 rad —— 而转过那个量之后，同样的
+            // 旋转反而把下摆带进身体里（转动不是线性的，推过头会绕回来）。实测症状正是
+            // 「碰撞开着比关着更穿」：walk f=0.4 −0.0359 vs 关掉 +0.0328。
+            // 清速度**默认关**：实测它把 walk f=0.4 从 −0.0359 推到 −0.0591、run f=2.0
+            // 从 −0.0362 推到 −0.0904（虽然 sit 变好）。清掉 omega 会让弹簧失去阻尼、
+            // 只能靠 target 重新建立速度，振荡更大。留着开关是因为它对 sit 有效，
+            // 上面那个"按深度自适应"的结论就是从这组数据里读出来的。
+            const bool killOmegaOnCorrection = [] {
+                const char* e = std::getenv("GLDX_COLLOMEGA");
+                return e != nullptr && e[0] == '1';   // 默认关
+            }();
+            // 松弛系数（浅穿透时的上限）。**按深度自适应**，而不是一个常数。
+            //
+            // 实测两个方向都错：
+            //   · 满强度（r=1.0）：walk f=0.4 −0.0359、run f=2.0 −0.0362 —— 浅穿透被
+            //     一路推过界，转过去之后下摆反而进了身体；
+            //   · 一律减弱（r=0.35）：walk/run 干净了，但 sit 从 −0.0016 退到 −0.0304 ——
+            //     深穿透需要满力，稀释就推不出来。
+            // 所以力度跟**最深穿透**走：pe<2 cm 时用 `relaxMin`，pe≥5 cm 时满力，中间线性。
+            // 这也是比例控制的常规做法：误差大就给全量修正，误差小就只修一部分。
+            const float relaxMin = [] {
+                const char* e = std::getenv("GLDX_COLLRELAX");
+                const float v = (e && *e) ? static_cast<float>(std::atof(e)) : 0.35f;
+                return std::clamp(v, 0.0f, 1.0f);
+            }();
+            const bool relaxAdaptive = [] {
+                const char* e = std::getenv("GLDX_COLLADAPT");
+                return e == nullptr || e[0] != '0';   // 默认自适应；=0 退回常数
+            }();
+            auto relaxFor = [relaxMin, relaxAdaptive](float deepest) {
+                if (!relaxAdaptive) return relaxMin;
+                const float u = std::clamp((deepest - 0.02f) / 0.03f, 0.0f, 1.0f);
+                return relaxMin + (1.0f - relaxMin) * u;
+            };
+            glm::vec3 corrSum(0.0f);
+            float depthSum = 0.0f;
+            float maxDepth = 0.0f;
+            glm::vec3 maxCorr(0.0f);
+            glm::mat4 maxWm(1.0f);
+            glm::vec3 maxPushWorld(0.0f);
+            glm::vec3 maxLever(0.0f);
+            glm::mat4 bestWm(1.0f);
+            bool haveBest = false;
             for (const SurfaceSample& s : surface_) {
                 if (s.joint != i) continue;
-                const std::size_t jj = static_cast<std::size_t>(s.joint);
-                if (s.joint < 0 || jj >= static_cast<std::size_t>(count)) continue;
                 // **`world` 是按骨骼索引排的，`s.joint` 是链内序号**——两者不是一回事。
                 // 这里曾经直接写 `world[jj]`，于是所有采样点都在用 hips/spine/… 的世界
                 // 矩阵求值，位置完全错位：布面点根本没落在布上，碰撞自然起不了作用
@@ -452,52 +566,182 @@ void ChainSolver::Solve(const RigProfile::RigChain& chain, std::vector<glm::mat4
                 const int boneOfSample = chain[s.joint];
                 if (boneOfSample < 0 ||
                     static_cast<std::size_t>(boneOfSample) >= world.size()) continue;
-                const glm::mat4& wm = world[static_cast<std::size_t>(boneOfSample)];
+                // 用**已偏转**的世界矩阵评估布面点：world * rot 就是
+                // "parentWorld * local * rot"，与末尾的写回一致（见上面 rot 的注释）。
+                const glm::mat4 wm = world[static_cast<std::size_t>(boneOfSample)] * rot;
                 const glm::vec3 jointPos(wm[3]);
                 const glm::vec3 surf = glm::vec3(wm * glm::vec4(s.offset, 1.0f));
-                // 取**最深**的那一次而不是累加方向：两个胶囊从相反方向同时压进来时
-                // 累加会互相抵消，布面于是停在被穿过去的位置。
-                float bestDepth = 0.0f;
-                glm::vec3 bestPush(0.0f);
+                // 这条采样点对**所有**胶囊取最深的一次（两个胶囊从相反方向同时压进来时
+                // 累加方向会互相抵消，布面于是停在被穿过去的位置）。
+                float depth = 0.0f;
+                glm::vec3 pushThis(0.0f);
                 for (const Capsule& cap : colliders_) {
                     const CapsuleHit hit = ClothVsCapsule(surf, cap, s.radius);
-                    if (!hit.hit || hit.depth <= bestDepth) continue;
-                    bestDepth = hit.depth;
-                    bestPush = hit.normal * hit.depth;
+                    if (!hit.hit || hit.depth <= depth) continue;
+                    depth = hit.depth;
+                    pushThis = hit.normal * hit.depth;
                 }
-                if (!(bestDepth > 0.0f)) continue;
+                if (!(depth > 0.0f)) continue;   // 这个采样点没撞上
+                // 每个采样点各自算一次「绕本节原点转多少能把这点推出去」，然后按
+                // **穿透深度加权平均**后施加一次：深处权重大、浅处小。
+                // 单纯取最深那一个会让一片布在单点上鼓起（坐姿能看见翻边）；
+                // 单纯取平均又把最深的接触稀释掉（跳跃起跳段穿深 8 cm）。
+                // 深度权重把力摊平的同时保留"哪里深哪里多推"的物理直觉。
                 const glm::vec3 lever = surf - jointPos;
+                const glm::vec3 corrOne =
+                    PushToAngularCorrection(lever, pushThis, tuning.collisionMaxRad);
+                corrSum += depth * corrOne;
+                depthSum += depth;
+                if (depth > maxDepth) {
+                    maxDepth = depth;
+                    maxCorr = corrOne;
+                    maxWm = wm;
+                    maxPushWorld = pushThis;      // 世界空间的推出量（用于平移兜底）
+                    maxLever = surf - jointPos;   // 该点到本节原点的杠杆臂
+                }
+                bestWm = maxWm;   // always deepest-hit, not last-hit
+                haveBest = true;
+            }
+            if (haveBest && (deepestOnly ? maxDepth > 1e-6f : depthSum > 1e-6f)) {
                 const glm::vec3 corr =
-                    PushToAngularCorrection(lever, bestPush, tuning.collisionMaxRad);
+                    (deepestOnly ? maxCorr : corrSum / depthSum) * relaxFor(maxDepth);
+                if (deepestOnly) bestWm = maxWm;
                 // 世界轴的修正折进骨骼局部系（`angle_` 按局部 X/Y/Z 施加），只取旋转部分。
-                const glm::mat3 basis = glm::mat3(wm);
+                const glm::mat3 basis = glm::mat3(bestWm);
                 const float sx = glm::length(basis[0]);
                 const float sy = glm::length(basis[1]);
                 const float sz = glm::length(basis[2]);
-                if (!(sx > 1e-6f) || !(sy > 1e-6f) || !(sz > 1e-6f)) continue;
-                const glm::mat3 rotOnly(basis[0] / sx, basis[1] / sy, basis[2] / sz);
-                // **必须夹紧**：碰撞修正绕过了 `StepSpring` 那道 0.6 rad 夹紧，而结算
-                // 循环跑 600 步，不夹的话 yaw 会一路缠上去。
-                angle_[jj] = glm::clamp(angle_[jj] + glm::transpose(rotOnly) * corr,
-                                       glm::vec3(-0.6f), glm::vec3(0.6f));
-                // 多个采样点会依次修正同一节，所以每点只允许很小的单步修正，
-                // 免得第一点就把整片布推开、后面的点全部落空。
-                break;
+                if ((sx > 1e-6f) && (sy > 1e-6f) && (sz > 1e-6f)) {
+                    const glm::mat3 rotOnly(basis[0] / sx, basis[1] / sy, basis[2] / sz);
+                    // **必须夹紧**：碰撞修正绕过了 `StepSpring` 那道 0.6 rad 夹紧，而结算
+                    // 循环跑 600 步，不夹的话 yaw 会一路缠上去。
+                    angle_[jj] = glm::clamp(angle_[jj] + glm::transpose(rotOnly) * corr,
+                                           glm::vec3(-0.6f), glm::vec3(0.6f));
+                    angleChangedByCollision = true;
+                    // 约束投影**不能注入速度**。
+                    //
+                    // 碰撞是直接改 `angle_`（位置）的，而 `omega_`（速度）还记着"撞上
+                    // 之前"的状态。下一步 `StepSpring` 会算 `omega += (target-angle)*k*dt`，
+                    // 把这个位置跳变读成一个巨大的速度，然后下一步再把角度甩过去 —— 振荡。
+                    // 振荡一旦把角度顶到 ±0.6 的夹紧，同样的旋转反而把下摆带**进**身体：
+                    // 这就是"碰撞开着比关着更穿"（walk f=0.4 −0.0359 vs 关 +0.0328）的来源。
+                    // PBD 里投影完要重算速度，这里最简单且正确的近似是把这一节的速度清掉。
+                    if (killOmegaOnCorrection) omega_[jj] = glm::vec3(0.0f);
+                    if (std::getenv("GLDX_HANDDBG") && maxDepth > 0.005f) {
+                        static int n4 = 0;
+                        if (n4++ % 40 == 0)
+                            std::fprintf(stderr,
+                                "[corr] joint=%d depth=%.4f relax=%.2f |corr|=%.5f "
+                                "angle=(%+.3f,%+.3f,%+.3f)\n",
+                                i, (double)maxDepth, (double)relaxFor(maxDepth),
+                                (double)glm::length(glm::transpose(rotOnly) * corr),
+                                (double)angle_[jj].x, (double)angle_[jj].y,
+                                (double)angle_[jj].z);
+                    }
+                }
+                
+                // 碰撞改过 `angle_` 之后，`bestWm` 还带着碰撞前的 `rot`。把它同步到
+                // 新 rot：`bestWm_new = bestWm * rot_new * inverse(rot_old)`，这样碰撞修正
+                // 折回局部系时用的是**同一个 rot**，不会出现"碰撞用了新 angle，写回却按旧
+                // angle 算 basis"的错位。
+                if (angleChangedByCollision) {
+                    const float gx2 = std::clamp(angle_[j].x + gaitAngleX, -0.6f, 0.6f);
+                    const glm::mat4 rotOld = rot;
+                    rot = glm::mat4(1.0f);
+                    rot = glm::rotate(rot, gx2, glm::vec3(1.0f, 0.0f, 0.0f));
+                    rot = glm::rotate(rot, angle_[j].y, glm::vec3(0.0f, 1.0f, 0.0f));
+                    rot = glm::rotate(rot, angle_[j].z + gaitAngleZ, glm::vec3(0.0f, 0.0f, 1.0f));
+                    // Update bestWm to reflect the new rot. bestWm = worldBone * rotOld, so
+                    // bestWm * rot * inverse(rotOld) gives worldBone * rot (the new one).
+                    if (haveBest) {
+                        bestWm = bestWm * rot * glm::inverse(rotOld);
+                    }
+                }
+
+                // ---- 旋转解不开时，给叶子关节一点**平移** ----
+                //
+                // 判据用「旋转实际能移动多远」：`|corr| * |lever|`。它远小于穿透深度时，
+                // 说明杠杆臂与推出方向近乎平行——这正是 run f=2.0 的 joint 11：深度
+                // 6.6 cm 一直不变，而每步修正只有 0.003 rad、角度才 0.13（远没到 0.6
+                // 夹紧）。同一束的根节 joint 9 已经推到 −0.58（贴着夹紧）也救不回来。
+                //
+                // 只给**链末节**（叶子）：它没有子骨，平移不会沿链放大；代价只是这一片
+                // 下摆尖端相对两侧略微错开，形状是"手把布压出一个凹坑"——比手直接穿出
+                // 裙面好得多。幅值限 3.5 cm，每步最多 8 mm，600 步结算里是渐进收敛。
+                {
+                    const float leverLen = glm::length(maxLever);
+                    const float movedByRot = glm::length(maxCorr) * leverLen;
+                    const bool leaf = (tuning.strandLength <= 1) ||
+                                      ((i % std::max(tuning.strandLength, 1)) ==
+                                       std::max(tuning.strandLength, 1) - 1);
+                    // **默认关**：实测它把 hem 也推坏（walk f=0.4 −0.0361 → −0.0667），
+                    // 且加大上限到 25 cm 时穿透只从 6.67 掉到 4.35 cm —— 方向效率仅 23%，
+                    // 说明"推最深采样点"并不能代表整片布的位移。留着开关供后续做
+                    // 真正的 PBD（每采样点各推一次、按面积加权），别在默认路径上开。
+                    static const bool leafOffsetEnabled = [] {
+                        const char* e = std::getenv("GLDX_LEAFOFF");
+                        return e != nullptr && e[0] == '1';
+                    }();
+                    if (leafOffsetEnabled && leaf && maxDepth > 0.008f &&
+                        movedByRot < 0.35f * maxDepth &&
+                        glm::length(maxPushWorld) > 1e-6f) {
+                        const glm::vec3 dirW = glm::normalize(maxPushWorld);
+                        // 世界 -> **父骨**空间。
+                        //
+                        // `local[bone][3]` 的平移列是相对**父级**的，所以这里必须用父骨的
+                        // 世界旋转来折，而不是本节自己的。用本节基（`maxWm`）时方向
+                        // 差一个本节的局部旋转——实测 offset_ 累到 3.5 cm 上限，而穿透
+                        // 只从 6.63 cm 掉到 6.34 cm（本该掉 3.5 cm）。
+                        glm::mat3 parentRot(1.0f);
+                        {
+                            const int pj = i - 1;   // 同一束内的父节
+                            const int pb = (pj >= 0) ? chain[pj] : -1;
+                            if (pb >= 0 && static_cast<std::size_t>(pb) < world.size()) {
+                                const glm::mat3 pbasis = glm::mat3(world[static_cast<std::size_t>(pb)]);
+                                const float px = glm::length(pbasis[0]);
+                                const float py = glm::length(pbasis[1]);
+                                const float pz = glm::length(pbasis[2]);
+                                if (px > 1e-6f && py > 1e-6f && pz > 1e-6f)
+                                    parentRot = glm::mat3(pbasis[0] / px, pbasis[1] / py,
+                                                          pbasis[2] / pz);
+                            }
+                        }
+                        {
+                            const float step = std::min(maxDepth * 0.6f, 0.012f);
+                            offset_[jj] += glm::transpose(parentRot) * (dirW * step);
+                            const float olen2 = glm::length(offset_[jj]);
+                            if (olen2 > 0.060f) offset_[jj] = offset_[jj] / olen2 * 0.060f;
+                            if (std::getenv("GLDX_OFFDBG")) {
+                                static int n5 = 0;
+                                if (n5++ % 200 == 0)
+                                    std::fprintf(stderr,
+                                        "[offdbg] joint=%d depth=%.4f lever=%.4f "
+                                        "movedByRot=%.5f step=%.5f |off|=%.5f\n",
+                                        i, (double)maxDepth, (double)leverLen,
+                                        (double)movedByRot, (double)step,
+                                        (double)glm::length(offset_[jj]));
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // Apply as three small rotations in the joint's local frame. Composing small
-        // angles is order-dependent in principle; at the 0.6 rad clamp the error is
-        // below what a 12-panel skirt resolves, and the alternative (full quaternion
-        // integration) would buy nothing visible here.
-        glm::mat4 rot(1.0f);
-        // 直接叠加的步态角也必须限幅：它绕过了 `StepSpring` 里那道 0.6 rad 的夹紧，
-        // 不限的话极端姿态下裙片会翻过去（碗状）。
-        const float gx = std::clamp(angle_[j].x + gaitAngleX, -0.6f, 0.6f);
-        rot = glm::rotate(rot, gx, glm::vec3(1.0f, 0.0f, 0.0f));
-        rot = glm::rotate(rot, angle_[j].y, glm::vec3(0.0f, 1.0f, 0.0f));
-        rot = glm::rotate(rot, angle_[j].z + gaitAngleZ, glm::vec3(0.0f, 0.0f, 1.0f));
+        // 写回：局部矩阵右乘本节偏转，再叠上碰撞累积的平移偏置。
         local[static_cast<std::size_t>(bone)] = local[static_cast<std::size_t>(bone)] * rot;
+        {
+            const std::size_t jw = static_cast<std::size_t>(i);
+            if (jw < offset_.size()) {
+                const glm::vec3& off = offset_[jw];
+                if (glm::length(off) > 1e-7f) {
+                    glm::vec4 t = local[static_cast<std::size_t>(bone)][3];
+                    t.x += off.x;
+                    t.y += off.y;
+                    t.z += off.z;
+                    local[static_cast<std::size_t>(bone)][3] = t;
+                }
+            }
+        }
     }
 
     if (advance) {

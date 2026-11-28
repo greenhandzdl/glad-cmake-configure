@@ -198,6 +198,16 @@ void ProceduralWalk::SampleAtPhase(float phase, std::vector<glm::mat4>& outPose)
         // clipping seen on a walk. Outward is +side for the left, -side for the right.
         const float outSign = (s == 0) ? 1.0f : -1.0f;
         rotate(rig_.armUp[s], rig_.forward, tune.armOut * outSign);
+        // 横向外展（绕 `up`，镜像）。轴与符号都由实测定：GLDX_ARMCHK 显示绕
+        // `side` 是自旋、绕 `up` 用 outSign 原符号把双手推向**中线**（walk 右手
+        // +0.022 → −0.001），翻转后才是向外。幅度 0.22 rad ≈ 13°，手侧偏
+        // +0.45m×sin ≈ +9~10 cm，足够离开裙锥（run 双手原本只有 −0.03~−0.05 m）。
+        const float abOut = [&] {
+            const char* e = std::getenv("GLDX_ARMABDUC");
+            return (e && *e) ? static_cast<float>(std::atof(e)) : tune.armAbduct;
+        }();
+        rotate(rig_.armUp[s], rig_.up, -abOut * outSign);
+        rotate(rig_.armLow[s], rig_.up, -abOut * outSign);
         // 肩胛不是刚性支架：它跟着手臂前后动。三度就够让轮廓不再读成"方块上装着
         // 一条铰接的棍子"。
         rotate(rig_.clavicle[s], rig_.up, -tune.clavicleRoll * swingN);

@@ -195,11 +195,27 @@ public:
                    static_cast<double>(angle_[i].z);
             acc += static_cast<double>(omega_[i].x) + static_cast<double>(omega_[i].y) +
                    static_cast<double>(omega_[i].z);
+            // 平移偏置也算进指纹：它跨帧存活，漏掉它这条诊断就不再是"全部状态"。
+            if (i < offset_.size())
+                acc += static_cast<double>(offset_[i].x) + static_cast<double>(offset_[i].y) +
+                       static_cast<double>(offset_[i].z);
         }
         return acc;
     }
 
     void Reset(const RigProfile::RigChain& chain);
+
+    /**
+     * 第 `joint` 节的平移偏置（父空间，米）。碰撞用它把布面推出身体。
+     *
+     * 调用方在**重置 pose 之后**必须把它重新加回 `local[bone][3]`，否则下一步的
+     * 世界矩阵看不见这个偏移，碰撞会一直在同一点上重复撞同一个深度。
+     */
+    [[nodiscard]] const glm::vec3& OffsetAt(int joint) const noexcept {
+        static const glm::vec3 kZero(0.0f);
+        const std::size_t j = static_cast<std::size_t>(joint);
+        return (j < offset_.size()) ? offset_[j] : kZero;
+    }
 
     /**
      * 解算一帧。
@@ -284,6 +300,16 @@ private:
     // stays answerable from a debug dump.
     std::vector<glm::vec3> angle_;
     std::vector<glm::vec3> omega_;
+    // 每节的**平移**偏置（米，父空间），由碰撞在"旋转解不开"时累积。
+    //
+    // 为什么需要它：碰撞用「绕关节转」把布面点推出去，但杠杆臂与推出方向平行时
+    // `PushToAngularCorrection` 返回 ≈0（沿杠杆推是转不出来的）。实测 run f=2.0
+    // 的 joint 11（`スカート４-２`）被手胶囊插进 6.6 cm，而每步修正只有 0.003 rad、
+    // 角度只到 0.13（远低于 0.6 夹紧）——不是饱和，是几何上转不动。只能平移。
+    //
+    // 代价：平移会把相邻裙片的接缝拉开。所以只对**叶子关节**（链末节）给，且限幅
+    // 到几厘米——那是"手把布压出一个凹坑"的形状，比手直接穿出裙面好得多。
+    std::vector<glm::vec3> offset_;
     std::vector<glm::vec3> prevRootPos_;
     glm::vec3              prevRootUp_{0.0f, 1.0f, 0.0f};
     glm::vec3              prevRootVel_{0.0f};

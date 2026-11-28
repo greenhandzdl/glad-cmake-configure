@@ -98,6 +98,8 @@ struct JumpTuning {
     // 手臂：蓄力时向后摆、腾空时上举、落地时前伸缓冲。跳跃的手臂是"甩"出来的，
     // 它读起来比腿还重要——腿的幅度被裙子挡掉一半。
     float armBack = 0.50f;      // rad，蓄力后摆
+    /** 横向外展（绕 up，镜像）；把手从裙锥里移出去，见 ProceduralWalk 同名字段。 */
+    float armAbduct = 0.75f;
     float armLand = 0.40f;      // rad，落地前伸
     float elbowBend = 0.45f;    // rad，常驻屈肘（两根直棍不像人）
 };
