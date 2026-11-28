@@ -79,8 +79,24 @@ inline ClothProbes BuildClothProbes(const Character& character,
         if (bl >= 0) { out.legs.emplace_back(world[(std::size_t)bl][3]); out.legRadii.push_back(rad * 0.90f); }
         if (bf >= 0) { out.legs.emplace_back(world[(std::size_t)bf][3]); out.legRadii.push_back(rad * 0.85f); }
         // 手与小臂：下摆在每个站立姿态里都和手同高，不推开就会一直相交。
+        //
+        // 旧版只有「肘 + 腕」两个探针点，手指完全没有覆盖 —— 一条 15~20 cm 的
+        // 手套，能被推住的只有手腕附近那一小块。实测 sit 下 `handToSkirtCloth`
+        // 是 −0.0565 m（手插进裙面 5.6 cm），而这两个点的半径只有 4.8 cm。
+        // 这里沿「肘 -> 腕」方向再补两个点（腕前 8 / 14 cm），覆盖掌心和指尖。
         for (int b : {character.rig.armLow[sd], character.rig.hand[sd]}) {
             if (b >= 0) out.hands.emplace_back(world[(std::size_t)b][3]);
+        }
+        if (character.rig.hand[sd] >= 0 && character.rig.armLow[sd] >= 0) {
+            const glm::vec3 wrist = world[(std::size_t)character.rig.hand[sd]][3];
+            const glm::vec3 elbow = world[(std::size_t)character.rig.armLow[sd]][3];
+            const glm::vec3 fwd = wrist - elbow;
+            const float flen = glm::length(fwd);
+            if (flen > 1e-5f) {
+                const glm::vec3 u = fwd / flen;
+                out.hands.emplace_back(wrist + u * 0.08f);
+                out.hands.emplace_back(wrist + u * 0.14f);
+            }
         }
         const int au2 = character.rig.armUp[sd];
         const int al2 = character.rig.armLow[sd];
@@ -143,14 +159,27 @@ inline std::vector<gldx::Capsule> BuildBodyCapsules(const Character& character,
         if (wantHand && bh >= 0 && bl >= 0) {
             const glm::vec3 wrist = pos(bh);
             const glm::vec3 elbow = pos(bl);
-            const glm::vec3 dir = wrist - elbow;
-            const float len = glm::length(dir);
-            if (len > 1e-5f) {
-                gldx::Capsule hand;
-                hand.a = wrist - dir / len * 0.02f;   // 从腕略往回一点，覆盖手套口
-                hand.b = wrist + dir / len * 0.10f;
-                hand.radius = 0.050f;
-                out.push_back(hand);
+            const glm::vec3 fore = wrist - elbow;
+            const float flen = glm::length(fore);
+            if (flen > 1e-5f) {
+                const glm::vec3 fwd = fore / flen;
+                // 找一根不平行于前臂的轴，用作手掌横向。
+                glm::vec3 side = std::abs(glm::dot(fwd, glm::vec3(0.0f, 1.0f, 0.0f))) < 0.9f
+                                     ? glm::vec3(0.0f, 1.0f, 0.0f)
+                                     : glm::vec3(1.0f, 0.0f, 0.0f);
+                side = glm::normalize(glm::cross(fwd, side));
+                // 纵向：腕 -> 指尖（18 cm）。
+                gldx::Capsule handLong;
+                handLong.a = wrist - fwd * 0.02f;
+                handLong.b = wrist + fwd * 0.18f;
+                handLong.radius = 0.060f;
+                out.push_back(handLong);
+                // 横向：掌面（12 cm 宽）。
+                gldx::Capsule handSide;
+                handSide.a = wrist - side * 0.06f;
+                handSide.b = wrist + side * 0.06f;
+                handSide.radius = 0.055f;
+                out.push_back(handSide);
             }
         }
     }

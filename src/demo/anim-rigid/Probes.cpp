@@ -93,7 +93,7 @@ void ProbePenetration(const Character& character, const View& view) {
                 float bestGap = 1e9f;
                 for (const gldx::Capsule& c : caps) {
                     // 手胶囊的判据：半径 0.05（BuildBodyCapsules 里手就是这一档）。
-                    if (std::abs(c.radius - 0.050f) > 1e-4f) continue;
+                    if (std::abs(c.radius - 0.060f) > 1e-4f) continue;
                     for (const gldx::SurfaceSample& s : samples) {
                         if (s.joint < 0 || s.joint >= sk.count) continue;
                         const int b = sk.bones[s.joint];
@@ -106,33 +106,96 @@ void ProbePenetration(const Character& character, const View& view) {
                 }
                 std::fprintf(stderr, "[pen] handToSkirtCloth=%+.4f (negative = penetrating)\n",
                              (double)bestGap);
+                // 点名「哪一根裙骨、哪一个手胶囊」最差。没有它就只能看到"手穿裙子"
+                // 这一个结论，无法判断该改胶囊尺寸、改解算，还是改关节选择。
+                if (std::getenv("GLDX_PENWHO") && bestGap < 0.0f) {
+                    float bg = 1e9f;
+                    int bcap = -1, bjoint = -1;
+                    for (std::size_t ci = 0; ci < caps.size(); ++ci) {
+                        const gldx::Capsule& c = caps[ci];
+                        if (std::abs(c.radius - 0.060f) > 1e-4f &&
+                            std::abs(c.radius - 0.055f) > 1e-4f) continue;
+                        for (const gldx::SurfaceSample& s : samples) {
+                            if (s.joint < 0 || s.joint >= sk.count) continue;
+                            const int b = sk.bones[s.joint];
+                            if (b < 0 || (std::size_t)b >= pw.size()) continue;
+                            const glm::vec3 p2 =
+                                glm::vec3(pw[(std::size_t)b] * glm::vec4(s.offset, 1.0f));
+                            const glm::vec3 q2 = gldx::ClosestPointOnSegment(c.a, c.b, p2);
+                            const float g2 = glm::length(p2 - q2) - c.radius - s.radius;
+                            if (g2 < bg) { bg = g2; bcap = (int)ci; bjoint = s.joint; }
+                        }
+                    }
+                    if (bcap >= 0)
+                        std::fprintf(stderr,
+                                     "[pen]   worst hand-capsule #%d (r=%.3f) vs skirt joint %d "
+                                     "(bone %d) gap=%+.4f\n",
+                                     bcap, (double)caps[(std::size_t)bcap].radius, bjoint,
+                                     sk.bones[bjoint], (double)bg);
+                }
             }
 
-            // 腿/臂胶囊 vs 裙面采样点：每段肢体到布面的最小间隙（负 = 穿透）。
-            // 手那条判据已经证明"只看画面分不清遮挡与穿透"，腿同理。
+            // 身体 vs 裙面：**分成两个数**，因为它们的含义完全不同。
+            //
+            // 早期版本只报一个 `bodyToSkirtCloth`，它在九个动作上都停在 −0.0258 m。
+            // 用 `GLDX_PENWHO` 查出来是谁贡献的：胶囊 #0（髋→脊椎，r=0.13）撞**根节**
+            // （bone 72，`スカート6-0`）。那是裙腰——裙子本来就长在身体的腰上，
+            // 根节落在骨盆胶囊里是**正确的**，把它推出去等于把裙子从腰上撕下来。
+            // 所以：`waist` 只看根节（预期为负，说明裙子还挂在身上），
+            //       `hem`  只看非根节（下摆，这才是看得见的穿模判据）。
             {
                 const auto caps = BuildBodyCapsules(character, pw);
-                const auto& sk = character.rig.chains[static_cast<int>(gldx::RigChainKind::Skirt)];
-                const auto& samples = character.chainSurface[static_cast<int>(gldx::RigChainKind::Skirt)];
-                float legGap = 1e9f, armGap = 1e9f;
+                const int kindSkirt = static_cast<int>(gldx::RigChainKind::Skirt);
+                const auto& sk = character.rig.chains[kindSkirt];
+                const auto& samples = character.chainSurface[kindSkirt];
+                const int strandLen = std::max(character.chainTune[kindSkirt].strandLength, 1);
+                float hemGap = 1e9f, waistGap = 1e9f;
                 for (const gldx::Capsule& c : caps) {
-                    const bool isHand = std::abs(c.radius - 0.050f) < 1e-4f;
+                    const bool isHand = std::abs(c.radius - 0.060f) < 1e-4f;
                     const bool isArm = std::abs(c.radius - 0.048f) < 1e-4f ||
                                        std::abs(c.radius - 0.042f) < 1e-4f;
-                    if (isHand || isArm) continue;   // 只看腿/躯干那几段
+                    if (isHand || isArm) continue;   // 下摆只和腿/躯体比
                     for (const gldx::SurfaceSample& s : samples) {
                         if (s.joint < 0 || s.joint >= sk.count) continue;
                         const int b = sk.bones[s.joint];
                         if (b < 0 || (std::size_t)b >= pw.size()) continue;
-                        const glm::vec3 p = glm::vec3(pw[(std::size_t)b] * glm::vec4(s.offset, 1.0f));
+                        const glm::vec3 p =
+                            glm::vec3(pw[(std::size_t)b] * glm::vec4(s.offset, 1.0f));
                         const glm::vec3 q = gldx::ClosestPointOnSegment(c.a, c.b, p);
                         const float gap = glm::length(p - q) - c.radius - s.radius;
-                        legGap = std::min(legGap, gap);
+                        if (strandLen > 1 && (s.joint % strandLen) == 0) waistGap = std::min(waistGap, gap);
+                        else hemGap = std::min(hemGap, gap);
                     }
                 }
-                (void)armGap;
-                std::fprintf(stderr, "[pen] bodyToSkirtCloth=%+.4f (negative = penetrating)\n",
-                             (double)legGap);
+                // `hem` 是可见穿模的判据：负值说明腿/身体真的在布面外侧露出来。
+                std::fprintf(stderr,
+                             "[pen] hemToBody=%+.4f (visible clipping if negative)  "
+                             "waistToBody=%+.4f (expected negative: skirt hangs on the body)\n",
+                             (double)hemGap, (double)waistGap);
+                if (std::getenv("GLDX_PENWHO")) {
+                    float bg = 1e9f;
+                    int bcap = -1, bjoint = -1;
+                    for (std::size_t ci = 0; ci < caps.size(); ++ci) {
+                        const gldx::Capsule& c = caps[ci];
+                        for (const gldx::SurfaceSample& s : samples) {
+                            if (s.joint < 0 || s.joint >= sk.count) continue;
+                            if (strandLen > 1 && (s.joint % strandLen) == 0) continue;
+                            const int b = sk.bones[s.joint];
+                            if (b < 0 || (std::size_t)b >= pw.size()) continue;
+                            const glm::vec3 p =
+                                glm::vec3(pw[(std::size_t)b] * glm::vec4(s.offset, 1.0f));
+                            const glm::vec3 q = gldx::ClosestPointOnSegment(c.a, c.b, p);
+                            const float gap = glm::length(p - q) - c.radius - s.radius;
+                            if (gap < bg) { bg = gap; bcap = (int)ci; bjoint = s.joint; }
+                        }
+                    }
+                    if (bcap >= 0)
+                        std::fprintf(stderr,
+                                     "[pen]   worst body-capsule #%d (r=%.3f) vs skirt joint %d "
+                                     "(bone %d) gap=%+.4f\n",
+                                     bcap, (double)caps[(std::size_t)bcap].radius, bjoint,
+                                     sk.bones[bjoint], (double)bg);
+                }
             }
     std::fprintf(stderr, "[pen] worst=%.4f\n", (double)worst);
 }

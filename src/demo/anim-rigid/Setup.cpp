@@ -364,8 +364,15 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
     // 每根骨铺多个小点（点数按斑块大小自适应），每点半径只是**布料厚度**；早期版本
     // 用"一个点 + 斑块尺寸做半径"，结果每个点都和身体相撞（depth 0.7~1.3 m）
     // 把整圈裙摆卷到了腰上。
-    constexpr int   kMaxSamplesPerJoint = 9;
-    constexpr float kSampleCellSize     = 0.07f;   // 7 cm 一格：手掌/裙面都在这个量级
+    // 采样点密度：**按间距**而不是按面积开方。
+    //
+    // 旧式 `ceil(sqrt(diag / 0.07))` 在 diag≈0.3 m 的一片裙面上只给出 3 个点
+    // （0.3/0.07=4.3，开方 2.07，向上取整 3），间距约 10 cm —— 而手胶囊半径只有
+    // 5.5~6 cm，手正好落在两个采样点中间时**根本检测不到**：结算 600 步后
+    // `handToSkirtCloth` 仍有 −5.87 cm（run f=2.0，joint 11 与手胶囊 #7）。
+    // 改成 `ceil(diag / spacing)`，沿斑块直径铺点，间距直接可控。
+    constexpr int   kMaxSamplesPerJoint = 24;
+    constexpr float kSampleSpacing      = 0.05f;   // 5 cm 一点：小于手胶囊半径
     constexpr float kClothThickness     = 0.02f;
     constexpr float kPatchReach         = 0.35f;   // 一根骨负责的布面范围上限
     {
@@ -425,8 +432,8 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
                 glm::vec3 lo = pts[0], hi = pts[0];
                 for (const glm::vec3& p : pts) { lo = glm::min(lo, p); hi = glm::max(hi, p); }
                 const float diag = glm::length(hi - lo);
-                const float cells = std::max(1.0f, diag / kSampleCellSize);
-                const int want = std::clamp((int)std::ceil(std::sqrt(cells)), 1, kMaxSamplesPerJoint);
+                const int want = std::clamp((int)std::ceil(diag / kSampleSpacing), 1,
+                                            kMaxSamplesPerJoint);
                 // k-means（固定迭代次数，初值按顶点序均匀取，结果与运行次数无关）。
                 std::vector<glm::vec3> c((std::size_t)want);
                 for (int k = 0; k < want; ++k)
@@ -924,7 +931,7 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
         // "链序号当骨骼索引"那个 bug 的连带现象，修掉之后不再出现（见
         // doc/developer/cloth-collision.md 第 9 节）。
         skirtTune.collision = 1;
-        skirtTune.collisionMaxRad = 0.45f;   // 每帧单点最大修正；弹簧会把布拉回去，太小压不住
+        skirtTune.collisionMaxRad = 0.45f;   // 每帧单点最大修正；实测提到 0.60 结果一模一样（见 doc 第 11 节）
         // A/B 开关：`GLDX_NOCAPSULE=1` 退回旧的球探针路径（回归对照用）。
         if (const char* nc = std::getenv("GLDX_NOCAPSULE")) {
             if (nc[0] == '1') skirtTune.collision = 0;

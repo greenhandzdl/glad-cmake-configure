@@ -1003,8 +1003,63 @@ int main(int argc, char** argv) {
                     // 话世界矩阵已经被转过 600 次，而结算循环里的探针、摆腿信号、
                     // `tuck` 的侧向符号全都在读那个世界——量出来的目标不是冻结姿态的。
                     const std::vector<glm::mat4> settleBase = character.pose;
+                    // 输入指纹（与 [settlehash] 的输出指纹并排）：三次运行若输入一致
+                    // 而输出不同，则非确定性在解算器内部；若输入也不一致，则上游的
+                    // 姿态/探针路径才是源头。见 HANDOFF §1 的"不要继续猜"。
+                    if (std::getenv("GLDX_SETTLEINPUT")) {
+                        auto hashMats = [](const std::vector<glm::mat4>& v) {
+                            double h = 0.0;
+                            for (std::size_t b = 0; b < v.size(); ++b)
+                                for (int r = 0; r < 4; ++r)
+                                    for (int c = 0; c < 4; ++c)
+                                        h += static_cast<double>(v[b][r][c]) *
+                                             static_cast<double>(b * 16 + r * 4 + c) + 1.0;
+                            return h;
+                        };
+                        std::vector<glm::mat4> inWorld;
+                        model.skeleton().ComputeWorld(settleBase, model.Mat4(), inWorld);
+                        const ClothProbes ip = BuildClothProbes(character, inWorld);
+                        double probeHash = 0.0;
+                        auto accVec = [&probeHash](const std::vector<glm::vec3>& vs) {
+                            for (std::size_t i = 0; i < vs.size(); ++i)
+                                for (int c = 0; c < 3; ++c)
+                                    probeHash += static_cast<double>(vs[i][c]) *
+                                                 static_cast<double>(i * 3 + c) + 1.0;
+                        };
+                        accVec(ip.legs); accVec(ip.hands); accVec(ip.armMids);
+                        const GaitSwing ig = ComputeGaitSwing(character, inWorld);
+                        int chainCount = 0;
+                        for (int ci = 0; ci < gldx::RigChainKindCount; ++ci)
+                            if (character.rig.hasChain(static_cast<gldx::RigChainKind>(ci))) ++chainCount;
+                        std::fprintf(stderr,
+                            "[settleinput] clock=%.9f pose=%.9f world=%.9f probes=%.9f "
+                            "gaitL=%.9f gaitR=%.9f nLegs=%zu nHands=%zu nMids=%zu chains=%d\n",
+                            view.clock, hashMats(settleBase), hashMats(inWorld), probeHash,
+                            static_cast<double>(ig.left), static_cast<double>(ig.right),
+                            ip.legs.size(), ip.hands.size(), ip.armMids.size(), chainCount);
+                    }
                     for (int si = 0; si < character.secondarySettleSteps; ++si) {
                         character.pose = settleBase;
+                        // 把上一步的平移偏置**再施加回 pose**：offset_ 是解算器
+                        // 状态，写在 local[bone][3] 上；pose 被重置后，下一步的
+                        // ComputeWorld 就看不见它，碰撞检测于是永远在原地撞同一个
+                        // 深度（实测 0.0663 恒为不变，而 offset_ 已到 3.5 cm 上限）。
+                        // 角度不受影响——它们由 angle_ 从 settleBase 重新施加。
+                        for (int ci = 0; ci < gldx::RigChainKindCount; ++ci) {
+                            const auto& ch = character.rig.chains[ci];
+                            if (!character.rig.hasChain(static_cast<gldx::RigChainKind>(ci))) continue;
+                            const auto& solv = character.chainSolvers[ci];
+                            for (int j = 0; j < ch.count; ++j) {
+                                const std::size_t bj = static_cast<std::size_t>(ch.bones[j]);
+                                if (bj >= character.pose.size()) continue;
+                                const glm::vec3& off = solv.OffsetAt(j);
+                                if (glm::length(off) > 1e-7f) {
+                                    glm::vec4 t = character.pose[bj][3];
+                                    t.x += off.x; t.y += off.y; t.z += off.z;
+                                    character.pose[bj][3] = t;
+                                }
+                            }
+                        }
                         std::vector<glm::mat4> smWorldSettle;
                         model.skeleton().ComputeWorld(character.pose, model.Mat4(), smWorldSettle);
                         for (int ci = 0; ci < gldx::RigChainKindCount; ++ci) {
