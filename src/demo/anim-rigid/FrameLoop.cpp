@@ -48,6 +48,18 @@ void RunFrame(FrameContext& ctx, const gldx::win::FrameInfo& info) {
     bool& press2Done = ctx.press2Done;
     bool& firstFrame = ctx.firstFrame;
 
+    // 分阶段计时（GLDX_PROFILE=1）。帧率问题只有拆开量才知道是谁：
+    // `--off secondary` 这类开关改的是**行为**，用它来推断耗时会把
+    // "这个阶段很快" 和 "这个开关没生效" 混在一起。
+    const bool profile = std::getenv("GLDX_PROFILE") != nullptr;
+    auto tick = [] { return std::chrono::steady_clock::now(); };
+    auto msSince = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto tp0 = profile ? tick() : decltype(tick()){};
+    const auto tpA = profile ? tick() : decltype(tick()){};
+    auto tpB = tpA, tpC = tpA, tpD = tpA, tpE = tpA, tpF = tpA;
+
     // Stage B: the worker finished, so build the GL objects on this thread.
     // The very first frame waits for it instead of drawing an empty stage:
     // the window is already up (that is what the worker is for), but a frame
@@ -452,11 +464,14 @@ void RunFrame(FrameContext& ctx, const gldx::win::FrameInfo& info) {
 
         // The chains are the only stage that carries state across frames, and the only
         // place --freeze-at can break A/A equality; see ClothStage.h for the two paths.
+        tpB = profile ? tick() : tpB;
         RunSecondaryMotion(character, view, model, static_cast<float>(info.dt), info.time);
+        tpC = profile ? tick() : tpC;
 
         // Skinning + ground contact + "sit the character on the floor" is one stage:
         // it must run in that order and all three steps operate on character.palette.
         BuildGroundPalette(character, view, model, clipSeconds);
+        tpD = profile ? tick() : tpD;
         // Diagnostics (all env-gated, all pure readers of the finished pose) live in
         // Probes.cpp so the functional code around them - finger curl, twist bones,
         // seated lift, ground solve - is not interleaved with measurement.
@@ -521,7 +536,18 @@ void RunFrame(FrameContext& ctx, const gldx::win::FrameInfo& info) {
     frame.overlay.font   = &font;
     frame.overlay.white  = &white;
 
+    tpE = profile ? tick() : tpE;
     renderer.Render(frame);
+    tpF = profile ? tick() : tpF;
+    if (profile) {
+        static int pn = 0;
+        if (pn++ % 30 == 0)
+            std::fprintf(stderr,
+                         "[prof] pose=%.2f cloth=%.2f palette=%.2f "
+                         "camera=%.2f render=%.2f total=%.2f ms\n",
+                         msSince(tpA, tpB), msSince(tpB, tpC), msSince(tpC, tpD),
+                         msSince(tpD, tpE), msSince(tpE, tpF), msSince(tp0, tpF));
+    }
 }
 
 }  // namespace anim
