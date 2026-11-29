@@ -142,6 +142,11 @@ cmp -l /tmp/d1.bmp /tmp/d2.bmp | wc -l     # 期望 0
    连带修掉：`HudPass.h` 的 `MakeSolidDesc` 原来是非 inline 自由函数，两个 TU 包含后
    链接期 duplicate symbol（仓库本来就有这条规则，只是之前没被触发）；`FrameLoop.cpp`
    必须 `import gldx; import gldxwin;` 都在 demo 头文件**之前**。
+   之后又把两个大阶段继续抽出去，全部逐字节等价（九动作 × 三次运行 md5 与抽取前
+   相同）：`ClothStage.{h,cpp}` 的 `RunSecondaryMotion`（二次运动 + 冻结结算，332 行）
+   与 `PaletteStage.{h,cpp}` 的 `BuildGroundPalette`（蒙皮 + 贴地，254 行）。现在的
+   文件结构：`main.cpp` 528（装配）/ `FrameLoop.cpp` 527（编排 + 相机 + 渲染）/
+   `ClothStage.cpp` 332 / `PaletteStage.cpp` 254，全部落在 500~600 行以内。
 2. ~~**约 27 个 `GLDX_*` 探针块（约 620 行）** 混在帧循环里~~ —— **已完成**：六个探针
    （`ProbePenetration`/`ProbeSkirtTrace`/`ProbeSkirtSymmetry`/`ProbeHairTip`/
    `ProbeTwistCheck`/`ProbeLimbsAndHands`）都在 `Probes.h/.cpp` 里，帧循环只剩 5 行调用。
