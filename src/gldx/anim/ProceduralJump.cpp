@@ -172,11 +172,6 @@ void ProceduralJump::Sample(float t, std::vector<glm::mat4>& outPose) const {
         rotate(rig_.armUp[s], rig_.side, -armBack);
         const float elbow = -(0.35f + tune.airElbow * std::max(armSpread, 0.0f));
         rotate(rig_.armLow[s], rig_.side, elbow);
-        // 横向外展（绕 `up`，镜像）：蓄力/落地两段手臂贴近躯干时手会埋进裙锥
-        // （实测 jump f=0.4 handToSkirtCloth −0.0365）。与 walk/run 同一套：0.45 rad
-        // ≈ 26°，腾空段 spread>0 时手臂本来就向外，叠加不会超过。
-        rotate(rig_.armUp[s], rig_.up, -tune.armAbduct * (s == 0 ? 1.0f : -1.0f));
-        rotate(rig_.armLow[s], rig_.up, -tune.armAbduct * (s == 0 ? 1.0f : -1.0f));
     }
 
     // ---- 腿 ----

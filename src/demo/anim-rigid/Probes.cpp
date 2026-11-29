@@ -24,6 +24,21 @@ std::vector<glm::mat4> WorldsOf(const Character& character) {
     return w;
 }
 
+// The DRAWN state, not the posed state.
+//
+// palette[i] = model * world_rig * restWorld(i)^-1, so palette[i] * restWorld(i) is
+// the model-space world matrix of bone i - the same matrix the vertex shader
+// consumes. Measuring character.pose instead hides every palette-level fix
+// (skirtFlare, gait lift, and the hand-clearance push); this helper is what makes
+// a cloth displacement visible to the penetration probe.
+std::vector<glm::mat4> DrawnWorldsOf(const Character& character) {
+    const auto& rest = character.model.restWorld();
+    std::vector<glm::mat4> w(character.palette.size(), glm::mat4(1.0f));
+    const std::size_t n = std::min(w.size(), rest.size());
+    for (std::size_t i = 0; i < n; ++i) w[i] = character.palette[i] * rest[i];
+    return w;
+}
+
 }  // namespace
 
 void ProbePenetration(const Character& character, const View& view) {
@@ -31,7 +46,7 @@ void ProbePenetration(const Character& character, const View& view) {
     // 就说明布面被穿过去了，穿透深度 = 半径 - 距离。扫相位取最大值。
     if (std::getenv("GLDX_PEN") == nullptr) return;
     (void)view;
-    const std::vector<glm::mat4> pw = WorldsOf(character);
+    const std::vector<glm::mat4> pw = DrawnWorldsOf(character);
     const auto& skc2 = character.rig.chains[static_cast<int>(gldx::RigChainKind::Skirt)];
     float worst = 0.0f;
     if (skc2.count > 0) {

@@ -170,16 +170,6 @@ void ProceduralRun::Sample(float t, std::vector<glm::mat4>& outPose) const {
     // the skirt while the other stayed inside it - the "arms stretched sideways" run.
     rotate(rig_.armUp[kRigLeft], rig_.forward, tune.armOut);
     rotate(rig_.armUp[kRigRight], rig_.forward, -tune.armOut);
-    // 横向外展（绕 `up`，镜像取反），理由与幅度见 ProceduralWalk 同名字段。
-    const float abOut = [&] {
-        const char* e = std::getenv("GLDX_ARMABDUC");
-        return (e && *e) ? static_cast<float>(std::atof(e)) : tune.armAbduct;
-    }();
-    rotate(rig_.armUp[kRigLeft], rig_.up, -abOut);
-    rotate(rig_.armUp[kRigRight], rig_.up, +abOut);
-    rotate(rig_.armLow[kRigLeft], rig_.up, -abOut);
-    rotate(rig_.armLow[kRigRight], rig_.up, +abOut);
-    rotate(rig_.armUp[kRigRight], rig_.up, +tune.armAbduct);
 
     const float yawDriver = left.hip / std::max(tune.hipSwing, 1e-4f);
     rotate(rig_.hips, rig_.up, tune.hipYaw * yawDriver);

@@ -165,7 +165,11 @@ md5 门禁就把效果给用户看了**，用户看到的是动作变形的画�
 死代码 `low` 那一趟是**纯删除**（结果不被使用），可以单独先做、单独验证，
 风险为零——上一轮把它和另外两项混在一起提交，是第二个错误。
 
-### 3.9.2 用户最新指令（未完成，下一轮的第一件事）
+### 3.9.2 用户最新指令 —— **已完成（见 §3.10）**
+
+> 原指令保留在此，供查证。实际修法与当时设想不同：没有"调肩"，而是把 pose 全部
+> 还原成 origin/master、改由布面让位。详见文末 §3.10。
+
 
 > "另外还是有部分穿模，尝试解决一下。比如手与身子穿模，你调下肩的参数就好了，
 > 不需要加碰撞"
@@ -266,3 +270,33 @@ GLDX_BONES / GLDX_CHAINS / GLDX_PROPS / GLDX_AXES / GLDX_MAT / GLDX_DUMP_JOINTS 
 GLDX_SKIRTDRIVE   # 每片裙片的 lat/fwd/sw/gx/gz 与弹簧角，查"哪一片在乱动"
 // 另：`--on twoside` 逐材质按资产的双面标记关剔除（默认关，对这份资产与默认逐字节相同）
 ```
+
+## 3.10（已完成）动作回到线上版本 + 手/裙穿模由布面让位修复（2026-11-29）
+
+**问题**：上一轮 armAbduct=0.75（≈43°，绕 `up`）清了手-裙间隙，但把垂在体侧的手臂
+扫向身体**前方**，walk 像"伸手去够东西"——与线上版本 origin/master 的自然步态不同。
+用户要求：动作不变、穿模要修。
+
+**改法**：
+
+1. `src/gldx/anim/ProceduralWalk.{h,cpp}`、`ProceduralRun.{h,cpp}`、
+   `ProceduralJump.{h,cpp}` **逐字节还原成 origin/master**（删除 armAbduct 字段与旋转，
+   含 ProceduralRun 里那行重复/不对称的 `rotate(armUp[R], up, +tune.armAbduct)`）。
+   判据：`git diff origin/master -- <这六个文件>` 为空。
+2. 穿模改在 `src/demo/anim-rigid/PaletteStage.cpp` 的 palette 层：蒙皮后、贴地前，
+   量手胶囊 vs 裙面采样点的负间隙，把被插到的裙骨沿水平径向推开，迭代 3 轮。
+   pose 完全不改，所以动作与线上版本一致。
+3. `Probes.cpp` 的 `ProbePenetration` 改为读 `palette[i] * restWorld[i]`（画出来的状态），
+   否则看不见 palette 层修正。
+
+**复测**：九动作 freeze 1.0 的 `handToSkirtCloth`（drawn 口径）：walk +0.019/+0.017、
+run +0.016/+0.041、crouchwalk +0.041/+0.029、attack +0.002/+0.016、jump +0.027/+0.055、
+sit +0.073/+0.070、idle/crouch/swim 全正；前臂 vs 裙面 walk +0.008、run +0.001、
+crouchwalk +0.010、attack ≈0。walk/run/attack/sit freeze 1.5 各跑两次 `cmp` 差 0 字节。
+`--on report` 的 crouch==crouchwalk 仍为 0、rig 20/20 不变。文件最大仍是 Setup.cpp 989 行。
+全量细节见 `doc/developer/cloth-collision.md` §13。
+
+**踩过的两个坑**（都在 PaletteStage 的注释里）：
+
+* 改 `character.pose` 再蒙皮不还原 → 跨帧震荡，两次运行差 218 万字节；
+* 蒙皮前推 palette → 用的是上一帧的 palette，推错输入。
