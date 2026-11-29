@@ -124,7 +124,10 @@ private:
     const View&      view_;
 };
 
-gldx::Texture2DDesc MakeSolidDesc(std::uint8_t r = 255, std::uint8_t g = 255,
+// `inline` is required, not cosmetic: this header is now included by two TUs
+// (main.cpp and FrameLoop.cpp), and a non-inline free function in a header is a
+// duplicate-symbol error at link time.
+inline gldx::Texture2DDesc MakeSolidDesc(std::uint8_t r = 255, std::uint8_t g = 255,
                                   std::uint8_t b = 255, std::uint8_t a = 255,
                                   bool srgb = false) {
     gldx::Texture2DDesc d;
