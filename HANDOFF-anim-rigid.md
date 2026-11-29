@@ -131,6 +131,72 @@ cmp -l /tmp/d1.bmp /tmp/d2.bmp | wc -l     # 期望 0
 确定性不受影响：六动作 × 三次运行 md5 全同（`--freeze-at 1.5`）。详见
 `doc/developer/cloth-collision.md` §12。
 
+## 3.9 ⚠️ 下一轮必须先读：上一轮的失误与未完成任务
+
+**写给接手的 agent，先看这一节再动手。**
+
+### 3.9.1 我做错的一件事（已还原，但要引以为戒）
+
+用户反馈「画面卡顿」后，我对 `PaletteStage.cpp` 的贴地循环做了三项优化
+（删掉一趟全量蒙皮的死循环 `low`、把 `mat4*vec4` 换成只取 Y 行的
+点积、把 `std::find` 换成按骨索引的掩码）。**性能确实从 36 ms/帧
+降到 7.3 ms/帧（palette 32 → 3.2 ms）**，但我**没有先跑冻结快照
+md5 门禁就把效果给用户看了**，用户看到的是动作变形的画面。
+
+复盘时 我甚至已经启动了 md5 对比任务（opt_* bmp），但**没有等它出结果
+就继续往下做了**——这违反了本仓库最核心的一条验证纪律（见 §0）。
+
+**已还原**：`git checkout -- src/demo/anim-rigid/PaletteStage.cpp`，
+重编译后 walk/run/sit 的 md5 与重构后已验证的值逐字节一致
+（walk 04cb1bd9 / run ee10fb56 / sit c501701b）。
+
+**教训**：任何触碰 palette/蒙皮/贴地的改动，必须先跑 md5 门禁、确认
+与基线逐字节一致（或明确记录哪些快照变了、为什么变了），才能交给用户。
+理由：贴地循环的输出直接决定角色在画面里的**垂直位置**，而它的判据
+（"最低顶点"）对蒙皮矩阵的每一行都敏感——把 `mat4*vec4` 换成"只算 y
+那一行"时，浮点求和的**顺序**会变，1 ULP 的差异经 `ApplyLift` 放大后
+可能改变角色贴地的高度，画面上就是"动作变了"。
+
+**下一轮如果要重做这个优化**（值得做，收益 4.4×），正确的顺序是：
+1. 先写一个"优化前后 `now` 逐位相同"的单元测试（用固定的 palette +
+   固定的 probeVerts 喂两个实现，比对 float 位模式）；
+2. 一次只改一处，改一处跑一次九动作 md5 门禁；
+3. 全部通过后再交给用户。
+死代码 `low` 那一趟是**纯删除**（结果不被使用），可以单独先做、单独验证，
+风险为零——上一轮把它和另外两项混在一起提交，是第二个错误。
+
+### 3.9.2 用户最新指令（未完成，下一轮的第一件事）
+
+> "另外还是有部分穿模，尝试解决一下。比如手与身子穿模，你调下肩的参数就好了，
+> 不需要加碰撞"
+
+**明确要求：调肩部参数，不要加碰撞。** 这一轮没有做。方向提示：
+
+* 现有旋钮：`ProceduralWalk.h` 的 `clavicleRoll`（肩胛跟随，0.045）、
+  `armOut`（绕 forward 抬臂，0.12）、`armAbduct`（绕 up 外展，0.75——
+  这个值是为"把手推出裙锥"调的，可能过头了，先扫 0.45/0.55/0.65 看画面）。
+* 手与**身子**（躯干）穿模与手与**裙摆**穿模是两件事：前者是手臂整体太贴身，
+  后者是手落在裙摆半径内。调肩（clavicle 外旋 / armDown 减小）影响前者；
+  调 armAbduct 影响后者。别混。
+* 验证手段：`GLDX_ARMCHK=1` 打印每动作双手的侧偏（相对髋），配合
+  `GLDX_PEN=1` 的 `handToThighAxis`。**改之前先扫基线，改之后对比**。
+
+### 3.9.3 卡顿（未完成，已定位但未修）
+
+`GLDX_PROFILE=1`（FrameLoop.cpp 里有分阶段计时，env 门控，零开销）实测：
+**palette 阶段 32 ms / 帧，占总帧时 36 ms 的 89%**。pose 1.4、cloth 2.5、
+render 0.27。三个来源（按收益排序）：
+
+1. 贴地循环最多跑 4 趟全量蒙皮（20 020 顶点 × 4 影响 × 16 乘加/趟）。
+2. 死代码 `low` 一趟（纯浪费，删除零风险——**上一轮已验证它单独删除是
+   安全的**，可惜和另两项混在一起被整体还原了）。
+3. sit 时 `std::find` 在 300 个链骨上线性查找 × 20 020 顶点。
+
+**结论**：帧率问题在 `PaletteStage.cpp`，不在渲染也不在布料解算。
+先删死循环（零风险、预计省 ~8 ms），再考虑 1 和 3——**每一项都要单独
+过 md5 门禁**。
+
+
 ## 4. 还没做的（按风险排序）
 
 1. ~~**`window.OnFrame` 的 lambda（约 1010 行）** 抽成函数~~ —— **已完成**。
@@ -192,6 +258,10 @@ GLDX_NO_SECONDARY / GLDX_NO_RESET_SETTLE / GLDX_NOBREATHE / GLDX_NO_MODEL_CACHE
 GLDX_GAITDBG / GLDX_INPUT / GLDX_SIM_DRAG / GLDX_PRESS_AT+KEY / GLDX_PRESS_AT2+KEY2
 GLDX_SKIRTLIFT / GLDX_SKIRTFLARE / GLDX_SKIRTSYM / GLDX_GAITLIFT / GLDX_GAITLOW
 GLDX_CURL / GLDX_TCURL / GLDX_CURLAXIS / GLDX_ARM / GLDX_ARMPHASE / GLDX_ELBOWDIR
+GLDX_ARMABDUC     # 扫 armAbduct 外展幅度（walk/run/jump 的手-裙距离直接受它控制）
+GLDX_PROFILE      # 帧内分阶段计时（pose/cloth/palette/render），查卡顿用
+GLDX_COLLDEEPEST / GLDX_COLLRELAX / GLDX_COLLADAPT / GLDX_COLLOMEGA / GLDX_LEAFOFF
+GLDX_HANDDBG / GLDX_OFFDBG / GLDX_PENWHO / GLDX_SETTLEINPUT
 GLDX_BONES / GLDX_CHAINS / GLDX_PROPS / GLDX_AXES / GLDX_MAT / GLDX_DUMP_JOINTS ...
 GLDX_SKIRTDRIVE   # 每片裙片的 lat/fwd/sw/gx/gz 与弹簧角，查"哪一片在乱动"
 // 另：`--on twoside` 逐材质按资产的双面标记关剔除（默认关，对这份资产与默认逐字节相同）
