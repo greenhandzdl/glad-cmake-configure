@@ -133,12 +133,20 @@ cmp -l /tmp/d1.bmp /tmp/d2.bmp | wc -l     # 期望 0
 
 ## 4. 还没做的（按风险排序）
 
-1. **`window.OnFrame` 的 lambda（约 990 行，main.cpp:487 起）** 仍没抽出去。它捕获了 ~15 个
-   局部量（`load` `character` `view` `renderer` `sprite` `font` `white` `camera` `hudRaw`
-   `pressAt/pressKey/press2At/press2Key` `traceAction` `modelPath` `flags` `firstFrame`）。
-   抽成函数需要一个打包这些的上下文结构体。**这是最大的一块，也是最容易改坏的**。
-2. **约 27 个 `GLDX_*` 探针块（约 620 行）** 仍混在帧循环里。整块搬到 `Probes.h/.cpp` 需要先确认
-   每个探针只用 `(Character, View)` 就能跑——多数已经自己算世界矩阵，所以可行，但要一个个核对。
+1. ~~**`window.OnFrame` 的 lambda（约 1010 行）** 抽成函数~~ —— **已完成**。
+   现在是 `FrameLoop.h` 的 `anim::FrameContext` + `FrameLoop.cpp` 的 `anim::RunFrame`；
+   `main.cpp` 1524 → 528 行。捕获量实际是 17 个（`window` 也要，函数体用了 7 次；
+   `hudRaw`/`modelPath`/`flags` **一次都没用**，所以没进结构体）。搬法是机械的：函数体
+   逐字搬过去、开头用引用重新绑定原名，所以评审只需对比两段文本。验收判据是
+   **六动作 × 三次冻结快照的 md5 与搬运前逐个相同**。
+   连带修掉：`HudPass.h` 的 `MakeSolidDesc` 原来是非 inline 自由函数，两个 TU 包含后
+   链接期 duplicate symbol（仓库本来就有这条规则，只是之前没被触发）；`FrameLoop.cpp`
+   必须 `import gldx; import gldxwin;` 都在 demo 头文件**之前**。
+2. ~~**约 27 个 `GLDX_*` 探针块（约 620 行）** 混在帧循环里~~ —— **已完成**：六个探针
+   （`ProbePenetration`/`ProbeSkirtTrace`/`ProbeSkirtSymmetry`/`ProbeHairTip`/
+   `ProbeTwistCheck`/`ProbeLimbsAndHands`）都在 `Probes.h/.cpp` 里，帧循环只剩 5 行调用。
+   留下的 `std::getenv("GLDX_*")` 是**调参旋钮**（`GLDX_CURL`/`GLDX_SKIRTLIFT`/`GLDX_ARMABDUC`…），
+   它们 ad-hoc 地覆盖 tuning 字段，不属于探针。
 3. 上面第 2 节那个"单面薄片花边"的锯齿（资产侧）。
 
 ## 5. 重构/调试时踩过的坑（会再踩一次）
