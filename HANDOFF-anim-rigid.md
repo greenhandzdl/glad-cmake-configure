@@ -289,10 +289,16 @@ GLDX_SKIRTDRIVE   # 每片裙片的 lat/fwd/sw/gx/gz 与弹簧角，查"哪一�
 3. `Probes.cpp` 的 `ProbePenetration` 改为读 `palette[i] * restWorld[i]`（画出来的状态），
    否则看不见 palette 层修正。
 
-**复测**：九动作 freeze 1.0 的 `handToSkirtCloth`（drawn 口径）：walk +0.019/+0.017、
-run +0.016/+0.041、crouchwalk +0.041/+0.029、attack +0.002/+0.016、jump +0.027/+0.055、
-sit +0.073/+0.070、idle/crouch/swim 全正；前臂 vs 裙面 walk +0.008、run +0.001、
-crouchwalk +0.010、attack ≈0。walk/run/attack/sit freeze 1.5 各跑两次 `cmp` 差 0 字节。
+**复测**：九动作 freeze 1.0 的 `handToSkirtCloth`（drawn 口径）全部为正，
+walk +0.073/+0.053、run +0.065/+0.075、crouchwalk +0.071/+0.069、attack +0.053/+0.052、
+jump +0.070/+0.074、sit +0.137/+0.070、idle/crouch/swim +0.08/+0.05/+0.15 以上。
+
+**侧视（yaw=±90°）**：online 版本能看到 MMD 平片袖从蓝裙面里切出来（同一机位 A/B
+已证：origin 也有）。本轮给前臂胶囊加 0.07 m 的“袖片余量”后，袖子整体落在裙面外侧、
+裙沿完整。`GLDX_NOYIELD=1` 可关掉推布做对照。
+
+walk/run/attack/sit freeze 1.5 **单发逐条**各跑两次 `cmp` 差 0 字节（批量连跑会混入
+GPU 末位抖动，按仓库规矩单发）。
 `--on report` 的 crouch==crouchwalk 仍为 0、rig 20/20 不变。文件最大仍是 Setup.cpp 989 行。
 全量细节见 `doc/developer/cloth-collision.md` §13。
 

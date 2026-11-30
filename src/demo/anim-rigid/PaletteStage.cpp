@@ -86,12 +86,20 @@ void BuildGroundPalette(Character& character, View& view, const gldx::RiggedMode
             for (std::size_t i = 0; i < world.size(); ++i)
                 world[i] = character.palette[i] * model.restWorld()[i];
             const std::vector<gldx::Capsule> caps = BuildBodyCapsules(character, world);
-            std::vector<int> limbCaps;
+            // 有效半径：手胶囊就是手套半径；前臂额外加“袖片余量”。
+            //
+            // 这份资产的袖子是 MMD 的平片袖（白底蓝条），蒙在前臂骨上、比皮肤宽
+            // 7 cm 左右。用 0.042 的皮肤半径去推，布面停在袖筒里，侧视仍能看到
+            // 袖子从裙面穿出来（walk yaw=90°）。上臂的袖片不在这里，不加余量。
+            std::vector<std::pair<int, float>> limbCaps;
             for (std::size_t ci = 0; ci < caps.size(); ++ci) {
                 const float r = caps[ci].radius;
-                if (std::abs(r - 0.060f) < 1e-4f || std::abs(r - 0.055f) < 1e-4f ||
-                    std::abs(r - 0.048f) < 1e-4f || std::abs(r - 0.042f) < 1e-4f)
-                    limbCaps.push_back(static_cast<int>(ci));
+                if (std::abs(r - 0.060f) < 1e-4f || std::abs(r - 0.055f) < 1e-4f)
+                    limbCaps.emplace_back(static_cast<int>(ci), r);
+                else if (std::abs(r - 0.048f) < 1e-4f)
+                    limbCaps.emplace_back(static_cast<int>(ci), r);
+                else if (std::abs(r - 0.042f) < 1e-4f)
+                    limbCaps.emplace_back(static_cast<int>(ci), r + 0.07f);
             }
             if (limbCaps.empty()) break;
             // 每根裙骨的最深插入：深度 + 该点的推出方向（世界系，单位向量）。
@@ -103,12 +111,12 @@ void BuildGroundPalette(Character& character, View& view, const gldx::RiggedMode
                 if (b < 0 || static_cast<std::size_t>(b) >= world.size()) continue;
                 const glm::vec3 p(world[static_cast<std::size_t>(b)] *
                                   glm::vec4(s.offset, 1.0f));
-                for (int ci : limbCaps) {
+                for (const auto& [ci, effR] : limbCaps) {
                     const gldx::Capsule& c = caps[static_cast<std::size_t>(ci)];
                     const glm::vec3 q = gldx::ClosestPointOnSegment(c.a, c.b, p);
                     const glm::vec3 away = p - q;
                     const float dist = glm::length(away);
-                    const float gap = dist - c.radius - s.radius;
+                    const float gap = dist - effR - s.radius;
                     if (gap < 0.0f && dist > 1e-5f) {
                         const std::size_t bi = static_cast<std::size_t>(b);
                         if (-gap > depth[bi]) {
