@@ -19,6 +19,8 @@
  */
 
 #include <cstddef>
+#include <span>
+#include <vector>
 
 #include <glad/gl.h>
 
@@ -39,11 +41,13 @@ public:
     SkinnedMesh& operator=(SkinnedMesh&&) noexcept = default;
 
     // Stage B: create the GL objects from CPU data. Render-thread only.
-    void Upload(SkinnedMeshData&& data);
+    void Upload(SkinnedMeshData&& data, bool dynamic = false);
 
     void Draw() const;                        // whole mesh
+    void UpdateVertices(std::span<const SkinnedVertex> vertices);
 
     [[nodiscard]] bool        valid() const noexcept { return vao_.valid(); }
+    [[nodiscard]] bool        dynamic() const noexcept { return dynamic_; }
     [[nodiscard]] std::size_t vertexCount() const noexcept { return vertexCount_; }
     [[nodiscard]] std::size_t indexCount() const noexcept { return indexCount_; }
 
@@ -51,8 +55,10 @@ private:
     VertexArray vao_;
     GLBuffer    vbo_;
     GLBuffer    ebo_;
+    std::vector<SkinnedVertex> vertices_;
     std::size_t vertexCount_ = 0;
     std::size_t indexCount_ = 0;
+    bool dynamic_ = false;
 };
 
 } // namespace gldx

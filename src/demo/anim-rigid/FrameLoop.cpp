@@ -18,11 +18,11 @@ import gldx;
 import gldxwin;
 
 #include "FrameLoop.h"
-#include "ClothProbes.h"
 #include "Probes.h"
 #include "Setup.h"
 #include "PaletteStage.h"
 #include "ClothStage.h"
+#include "ParticleCloth.h"
 
 namespace anim {
 
@@ -471,6 +471,7 @@ void RunFrame(FrameContext& ctx, const gldx::win::FrameInfo& info) {
         // Skinning + ground contact + "sit the character on the floor" is one stage:
         // it must run in that order and all three steps operate on character.palette.
         BuildGroundPalette(character, view, model, clipSeconds);
+        RunParticleCloth(character, view, model, static_cast<float>(info.dt));
         tpD = profile ? tick() : tpD;
         // Diagnostics (all env-gated, all pure readers of the finished pose) live in
         // Probes.cpp so the functional code around them - finger curl, twist bones,

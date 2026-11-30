@@ -2,7 +2,7 @@
 import gldx;
 
 #include "Probes.h"
-#include "ClothProbes.h"
+#include "ParticleCloth.h"
 
 #include <cmath>
 #include <cstddef>
@@ -24,13 +24,10 @@ std::vector<glm::mat4> WorldsOf(const Character& character) {
     return w;
 }
 
-// The DRAWN state, not the posed state.
-//
-// palette[i] = model * world_rig * restWorld(i)^-1, so palette[i] * restWorld(i) is
-// the model-space world matrix of bone i - the same matrix the vertex shader
-// consumes. Measuring character.pose instead hides every palette-level fix
-// (skirtFlare, gait lift, and the hand-clearance push); this helper is what makes
-// a cloth displacement visible to the penetration probe.
+}  // namespace
+
+// Declared in Character.h: the single source of the palette-space world matrices,
+// shared by the probes and the particle-cloth stage.
 std::vector<glm::mat4> DrawnWorldsOf(const Character& character) {
     const auto& rest = character.model.restWorld();
     std::vector<glm::mat4> w(character.palette.size(), glm::mat4(1.0f));
@@ -39,14 +36,118 @@ std::vector<glm::mat4> DrawnWorldsOf(const Character& character) {
     return w;
 }
 
-}  // namespace
-
 void ProbePenetration(const Character& character, const View& view) {
     // 穿模量化：对每个腿部/手部探针，找最近的裙摆骨骼，若距离小于探针半径
     // 就说明布面被穿过去了，穿透深度 = 半径 - 距离。扫相位取最大值。
     if (std::getenv("GLDX_PEN") == nullptr) return;
     (void)view;
     const std::vector<glm::mat4> pw = DrawnWorldsOf(character);
+    if (character.particleCloth) {
+        std::vector<glm::vec3> vertices;
+        std::vector<std::uint32_t> triangles;
+        for (const auto& state : character.clothMeshes) {
+            const std::uint32_t base = static_cast<std::uint32_t>(vertices.size());
+            vertices.insert(vertices.end(), state.drawn.size(), glm::vec3(0.0f));
+            for (std::size_t vi = 0; vi < state.drawn.size(); ++vi)
+                vertices[base + static_cast<std::uint32_t>(vi)] = state.drawn[vi].position;
+            for (std::uint32_t vi : state.binding.renderTriangles)
+                triangles.push_back(base + vi);
+        }
+        std::vector<glm::mat4> world;
+        character.model.skeleton().ComputeWorld(character.pose, character.model.Mat4(), world);
+        auto proxies = gldx::BuildBodyProxySet(character.model.skeleton(), character.rig, world);
+        const auto sleeves = anim::PosedSleeveProxies(character, character.model, world);
+        const auto body = gldx::MeasureTrianglePenetration(vertices, triangles, proxies);
+        proxies.capsules.insert(proxies.capsules.end(), sleeves.capsules.begin(), sleeves.capsules.end());
+        const auto all = gldx::MeasureTrianglePenetration(vertices, triangles, proxies);
+        const auto sleeveOnly = gldx::MeasureTrianglePenetration(vertices, triangles, sleeves);
+        const int skirtKind = static_cast<int>(gldx::RigChainKind::Skirt);
+        const auto& skirt = character.rig.chains[skirtKind];
+        const int strand = std::max(character.chainTune[skirtKind].strandLength, 1);
+        std::vector<bool> waist(character.model.skeleton().size(), false);
+        for (int i = 0; i < skirt.count; i += strand)
+            if (skirt.bones[i] >= 0) waist[static_cast<std::size_t>(skirt.bones[i])] = true;
+        std::vector<std::uint32_t> hemTriangles;
+        std::vector<std::pair<std::size_t, std::size_t>> hemTriangleSources;
+        std::uint32_t meshOffset = 0;
+        for (const auto& state : character.clothMeshes) {
+            const std::size_t owner =
+                static_cast<std::size_t>(&state - character.clothMeshes.data());
+            const std::uint32_t base = meshOffset;
+            meshOffset += static_cast<std::uint32_t>(state.drawn.size());
+            auto touchesWaist = [&](std::uint32_t vi) {
+                const auto& v = state.original[vi];
+                for (int k = 0; k < 4; ++k)
+                    if (v.boneWeight[k] > 0.05f && v.boneIndex[k] < waist.size() &&
+                        waist[v.boneIndex[k]]) return true;
+                return false;
+            };
+            for (std::size_t t = 0; t + 2 < state.binding.renderTriangles.size(); t += 3) {
+                const auto a = state.binding.renderTriangles[t];
+                const auto b = state.binding.renderTriangles[t + 1];
+                const auto c = state.binding.renderTriangles[t + 2];
+                if (touchesWaist(a) || touchesWaist(b) || touchesWaist(c)) continue;
+                hemTriangles.push_back(base + a);
+                hemTriangles.push_back(base + b);
+                hemTriangles.push_back(base + c);
+                hemTriangleSources.emplace_back(owner, t / 3);
+            }
+        }
+        const auto hem = gldx::MeasureTrianglePenetration(vertices, hemTriangles, proxies);
+        if (std::getenv("GLDX_PENWHO")) {
+            float worstDepth = 0.0f;
+            std::size_t worstTriangle = 0;
+            std::size_t worstCapsule = 0;
+            glm::vec3 worstVertices[3]{};
+            for (std::size_t t = 0; t + 2 < hemTriangles.size(); t += 3) {
+                const glm::vec3 a = vertices[hemTriangles[t]];
+                const glm::vec3 b = vertices[hemTriangles[t + 1]];
+                const glm::vec3 c = vertices[hemTriangles[t + 2]];
+                const glm::vec3 samples[6] = {a, b, c, (a + b) * 0.5f,
+                                               (b + c) * 0.5f, (c + a) * 0.5f};
+                for (const glm::vec3& p : samples) {
+                    for (std::size_t ci = 0; ci < proxies.capsules.size(); ++ci) {
+                        const auto hit = gldx::ClothVsCapsule(p, proxies.capsules[ci], 0.003f);
+                        if (hit.hit && hit.depth > worstDepth) {
+                            worstDepth = hit.depth; worstTriangle = t / 3; worstCapsule = ci;
+                            worstVertices[0] = a; worstVertices[1] = b; worstVertices[2] = c;
+                        }
+                    }
+                }
+            }
+            if (worstDepth > 0.0f) {
+                const auto& cap = proxies.capsules[worstCapsule];
+                const auto [owner, localTriangle] = hemTriangleSources[worstTriangle];
+                const auto& state = character.clothMeshes[owner];
+                const std::uint32_t iv0 = state.binding.renderTriangles[localTriangle * 3];
+                std::fprintf(stderr,
+                             "[clothpen] worst capsule=%zu r=%.3f a=(%.3f %.3f %.3f) "
+                             "b=(%.3f %.3f %.3f) mesh=%zu triangle=%zu depth=%.5f "
+                             "v0=(%.3f %.3f %.3f) v1=(%.3f %.3f %.3f) v2=(%.3f %.3f %.3f)\n",
+                             worstCapsule, (double)cap.radius, (double)cap.a.x, (double)cap.a.y,
+                             (double)cap.a.z, (double)cap.b.x, (double)cap.b.y, (double)cap.b.z,
+                             owner, localTriangle, (double)worstDepth,
+                             (double)worstVertices[0].x, (double)worstVertices[0].y, (double)worstVertices[0].z,
+                             (double)worstVertices[1].x, (double)worstVertices[1].y, (double)worstVertices[1].z,
+                             (double)worstVertices[2].x, (double)worstVertices[2].y, (double)worstVertices[2].z);
+                std::fprintf(stderr,
+                             "[clothpen] original triangle=%u,%u,%u\n",
+                             iv0, state.binding.renderTriangles[localTriangle * 3 + 1],
+                             state.binding.renderTriangles[localTriangle * 3 + 2]);
+            }
+        }
+        std::fprintf(stderr,
+                     "[clothpen] triangles=%zu body contacts=%d max=%.5f p95=%.5f unresolved=%.4f; "
+                     "hem tris=%zu contacts=%d max=%.5f p95=%.5f unresolved=%.4f; "
+                     "sleeve contacts=%d max=%.5f p95=%.5f unresolved=%.4f\n",
+                     triangles.size() / 3, body.triangleContacts, (double)body.maxDepth,
+                     (double)body.p95Depth, (double)body.unresolved, hemTriangles.size() / 3,
+                     hem.triangleContacts, (double)hem.maxDepth, (double)hem.p95Depth,
+                     (double)hem.unresolved, sleeveOnly.triangleContacts,
+                     (double)sleeveOnly.maxDepth, (double)sleeveOnly.p95Depth,
+                     (double)sleeveOnly.unresolved);
+        return;
+    }
     const auto& skc2 = character.rig.chains[static_cast<int>(gldx::RigChainKind::Skirt)];
     float worst = 0.0f;
     if (skc2.count > 0) {
@@ -97,121 +198,6 @@ void ProbePenetration(const Character& character, const View& view) {
         std::fprintf(stderr, "[pen] handToThighAxis=%.4f\n", (double)hd);
     }
 
-            // 手胶囊 vs 裙面采样点：**真实**的穿透深度（负值 = 真的插进去了）。
-            //
-            // 这条判据存在的原因：只看画面分不清「手在后面被布挡住」和「手插进布里」。
-            // 而解算是否该反应，取决于后者。所以量出「手胶囊表面到最近布面点」的间隙。
-            {
-                const auto caps = BuildBodyCapsules(character, pw);
-                const auto& sk = character.rig.chains[static_cast<int>(gldx::RigChainKind::Skirt)];
-                const auto& samples = character.chainSurface[static_cast<int>(gldx::RigChainKind::Skirt)];
-                float bestGap = 1e9f;
-                for (const gldx::Capsule& c : caps) {
-                    // 手胶囊的判据：半径 0.05（BuildBodyCapsules 里手就是这一档）。
-                    if (std::abs(c.radius - 0.060f) > 1e-4f) continue;
-                    for (const gldx::SurfaceSample& s : samples) {
-                        if (s.joint < 0 || s.joint >= sk.count) continue;
-                        const int b = sk.bones[s.joint];
-                        if (b < 0 || (std::size_t)b >= pw.size()) continue;
-                        const glm::vec3 p = glm::vec3(pw[(std::size_t)b] * glm::vec4(s.offset, 1.0f));
-                        const glm::vec3 q = gldx::ClosestPointOnSegment(c.a, c.b, p);
-                        const float gap = glm::length(p - q) - c.radius - s.radius;
-                        bestGap = std::min(bestGap, gap);
-                    }
-                }
-                std::fprintf(stderr, "[pen] handToSkirtCloth=%+.4f (negative = penetrating)\n",
-                             (double)bestGap);
-                // 点名「哪一根裙骨、哪一个手胶囊」最差。没有它就只能看到"手穿裙子"
-                // 这一个结论，无法判断该改胶囊尺寸、改解算，还是改关节选择。
-                if (std::getenv("GLDX_PENWHO") && bestGap < 0.0f) {
-                    float bg = 1e9f;
-                    int bcap = -1, bjoint = -1;
-                    for (std::size_t ci = 0; ci < caps.size(); ++ci) {
-                        const gldx::Capsule& c = caps[ci];
-                        if (std::abs(c.radius - 0.060f) > 1e-4f &&
-                            std::abs(c.radius - 0.055f) > 1e-4f) continue;
-                        for (const gldx::SurfaceSample& s : samples) {
-                            if (s.joint < 0 || s.joint >= sk.count) continue;
-                            const int b = sk.bones[s.joint];
-                            if (b < 0 || (std::size_t)b >= pw.size()) continue;
-                            const glm::vec3 p2 =
-                                glm::vec3(pw[(std::size_t)b] * glm::vec4(s.offset, 1.0f));
-                            const glm::vec3 q2 = gldx::ClosestPointOnSegment(c.a, c.b, p2);
-                            const float g2 = glm::length(p2 - q2) - c.radius - s.radius;
-                            if (g2 < bg) { bg = g2; bcap = (int)ci; bjoint = s.joint; }
-                        }
-                    }
-                    if (bcap >= 0)
-                        std::fprintf(stderr,
-                                     "[pen]   worst hand-capsule #%d (r=%.3f) vs skirt joint %d "
-                                     "(bone %d) gap=%+.4f\n",
-                                     bcap, (double)caps[(std::size_t)bcap].radius, bjoint,
-                                     sk.bones[bjoint], (double)bg);
-                }
-            }
-
-            // 身体 vs 裙面：**分成两个数**，因为它们的含义完全不同。
-            //
-            // 早期版本只报一个 `bodyToSkirtCloth`，它在九个动作上都停在 −0.0258 m。
-            // 用 `GLDX_PENWHO` 查出来是谁贡献的：胶囊 #0（髋→脊椎，r=0.13）撞**根节**
-            // （bone 72，`スカート6-0`）。那是裙腰——裙子本来就长在身体的腰上，
-            // 根节落在骨盆胶囊里是**正确的**，把它推出去等于把裙子从腰上撕下来。
-            // 所以：`waist` 只看根节（预期为负，说明裙子还挂在身上），
-            //       `hem`  只看非根节（下摆，这才是看得见的穿模判据）。
-            {
-                const auto caps = BuildBodyCapsules(character, pw);
-                const int kindSkirt = static_cast<int>(gldx::RigChainKind::Skirt);
-                const auto& sk = character.rig.chains[kindSkirt];
-                const auto& samples = character.chainSurface[kindSkirt];
-                const int strandLen = std::max(character.chainTune[kindSkirt].strandLength, 1);
-                float hemGap = 1e9f, waistGap = 1e9f;
-                for (const gldx::Capsule& c : caps) {
-                    const bool isHand = std::abs(c.radius - 0.060f) < 1e-4f;
-                    const bool isArm = std::abs(c.radius - 0.048f) < 1e-4f ||
-                                       std::abs(c.radius - 0.042f) < 1e-4f;
-                    if (isHand || isArm) continue;   // 下摆只和腿/躯体比
-                    for (const gldx::SurfaceSample& s : samples) {
-                        if (s.joint < 0 || s.joint >= sk.count) continue;
-                        const int b = sk.bones[s.joint];
-                        if (b < 0 || (std::size_t)b >= pw.size()) continue;
-                        const glm::vec3 p =
-                            glm::vec3(pw[(std::size_t)b] * glm::vec4(s.offset, 1.0f));
-                        const glm::vec3 q = gldx::ClosestPointOnSegment(c.a, c.b, p);
-                        const float gap = glm::length(p - q) - c.radius - s.radius;
-                        if (strandLen > 1 && (s.joint % strandLen) == 0) waistGap = std::min(waistGap, gap);
-                        else hemGap = std::min(hemGap, gap);
-                    }
-                }
-                // `hem` 是可见穿模的判据：负值说明腿/身体真的在布面外侧露出来。
-                std::fprintf(stderr,
-                             "[pen] hemToBody=%+.4f (visible clipping if negative)  "
-                             "waistToBody=%+.4f (expected negative: skirt hangs on the body)\n",
-                             (double)hemGap, (double)waistGap);
-                if (std::getenv("GLDX_PENWHO")) {
-                    float bg = 1e9f;
-                    int bcap = -1, bjoint = -1;
-                    for (std::size_t ci = 0; ci < caps.size(); ++ci) {
-                        const gldx::Capsule& c = caps[ci];
-                        for (const gldx::SurfaceSample& s : samples) {
-                            if (s.joint < 0 || s.joint >= sk.count) continue;
-                            if (strandLen > 1 && (s.joint % strandLen) == 0) continue;
-                            const int b = sk.bones[s.joint];
-                            if (b < 0 || (std::size_t)b >= pw.size()) continue;
-                            const glm::vec3 p =
-                                glm::vec3(pw[(std::size_t)b] * glm::vec4(s.offset, 1.0f));
-                            const glm::vec3 q = gldx::ClosestPointOnSegment(c.a, c.b, p);
-                            const float gap = glm::length(p - q) - c.radius - s.radius;
-                            if (gap < bg) { bg = gap; bcap = (int)ci; bjoint = s.joint; }
-                        }
-                    }
-                    if (bcap >= 0)
-                        std::fprintf(stderr,
-                                     "[pen]   worst body-capsule #%d (r=%.3f) vs skirt joint %d "
-                                     "(bone %d) gap=%+.4f\n",
-                                     bcap, (double)caps[(std::size_t)bcap].radius, bjoint,
-                                     sk.bones[bjoint], (double)bg);
-                }
-            }
     std::fprintf(stderr, "[pen] worst=%.4f\n", (double)worst);
 }
 

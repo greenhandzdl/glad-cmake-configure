@@ -32,26 +32,12 @@
 
 #include <vector>
 
-#include "gldx/anim/ClothCollision.h"
 #include "gldx/anim/RigProfile.h"
 #include "gldx/anim/Skeleton.h"
 
 namespace gldx {
 
 
-/**
- * 一个布面采样点。
- *
- * 为什么是「一根骨多个点」而不是「一根骨一个点」：一根裙骨负责的布面是一片**斑块**
- * （实测该骨顶点到斑块重心的散布 p90 可达 0.3 m 以上）。用「一个点 + 大半径」去代表
- * 这片斑块是错的——半径一旦取成斑块尺寸，它就会和整具身体相撞（实测穿透 0.7~1.3 m，
- * 而大腿半径只有 0.085 m）。正确做法是**多个小点**铺在斑块上，每点半径只是布料厚度。
- */
-struct SurfaceSample {
-    int       joint  = 0;      // 属于链上第几节（`chain[joint]` 给骨骼）
-    glm::vec3 offset{0.0f};    // 相对该骨骼原点的偏移，**骨骼局部系**（米）
-    float     radius = 0.02f;  // 该点的布料余量（米），取布料厚度量级
-};
 /**
  * 一条链的物理参数。
  *
@@ -119,54 +105,6 @@ struct ChainTuning {
      */
     float inertia    = 0.0f;   // 前向：m/s² -> rad
     float inertiaZ   = 0.0f;   // 竖直：腾空/落地时下摆张开或收拢
-
-    /**
-     * 探针**拖动**布面的强度（m/s -> rad）。
-     *
-     * `inertia` 读的是根的加速度，可惜原地走的 demo 里身体几乎是匀速的：加速度
-     * 实测接近 0，增益从 0.06 拉到 0.20，摆幅只从 2.70 cm 变到 2.84 cm。真正在
-     * 动的是**腿**，而腿的探针在动、布却只被推不被动，于是裙摆只在腿贴近时才动。
-     *
-     * 这一项把探针的**速度**也接进来：腿扫过时布被它拖着走，走过去以后靠弹簧回摆。
-     * 于是每一步都有一次可见的摆动，而且方向始终跟着腿，不会固定朝一个方向。
-     */
-    float probeDrag  = 0.0f;
-
-    /**
-     * 步态直接驱动：两侧大腿各自的前后摆幅（米，膝盖相对髋的前向位移）与增益。
-     *
-     * 为什么不能用前面的物理项：这具资产是**短裙**，裙摆贴着骨盆，离它最近的探针
-     * 就是髋关节——而原地走时髋根本不平移，膝/踝在下摆下方、权重 w≈0。实测探针
-     * 速度加权后恒为 0.000，怎么加增益都不动。
-     *
-     * 所以按真实做法：把腿部摆动当成**信号**直接下发给裙片，并按裙片绕身体的
-     * 角度分配方向（前片跟着前摆的腿往前，后片跟着往后）。代价是它不是能量守恒
-     * 的物理，收益是"走路时裙子确实在摆"。
-     */
-    /**
-     * 布料-身体碰撞：是否启用**胶囊**碰撞（0 = 关，保持旧行为）。
-     *
-     * 关掉时 `Solve` 仍然跑老的「球探针推关节角度」那条路，所以可以 A/B。
-     * 打开后改为在**布面采样点**上判穿透、并把位置约束折回角度（见 ClothCollision.h）。
-     */
-    int   collision = 0;
-    /**
-     * 布面采样点的半径余量（米）。
-     *
-     * 采样点取的是「被这根骨主导的布面顶点**重心**」，而一片裙摆的外缘比重心更远。
-     * 不加余量时下摆会陷进去一个布料厚度。
-     */
-    float collisionSlack = 0.02f;
-    /**
-     * 单帧最大角度修正（rad）。
-     *
-     * 链是串联的：第 i 节转太多会把第 i+1 节甩出去，而且下一帧的采样点会跳变，
-     * 表现为布面在接触点附近自己抖。0.15~0.25 是稳的范围。
-     */
-    float collisionMaxRad = 0.20f;
-    float gaitSwingL = 0.0f;
-    float gaitSwingR = 0.0f;
-    float gaitDrive  = 0.0f;
 };
 
 /**
@@ -195,27 +133,11 @@ public:
                    static_cast<double>(angle_[i].z);
             acc += static_cast<double>(omega_[i].x) + static_cast<double>(omega_[i].y) +
                    static_cast<double>(omega_[i].z);
-            // 平移偏置也算进指纹：它跨帧存活，漏掉它这条诊断就不再是"全部状态"。
-            if (i < offset_.size())
-                acc += static_cast<double>(offset_[i].x) + static_cast<double>(offset_[i].y) +
-                       static_cast<double>(offset_[i].z);
         }
         return acc;
     }
 
     void Reset(const RigProfile::RigChain& chain);
-
-    /**
-     * 第 `joint` 节的平移偏置（父空间，米）。碰撞用它把布面推出身体。
-     *
-     * 调用方在**重置 pose 之后**必须把它重新加回 `local[bone][3]`，否则下一步的
-     * 世界矩阵看不见这个偏移，碰撞会一直在同一点上重复撞同一个深度。
-     */
-    [[nodiscard]] const glm::vec3& OffsetAt(int joint) const noexcept {
-        static const glm::vec3 kZero(0.0f);
-        const std::size_t j = static_cast<std::size_t>(joint);
-        return (j < offset_.size()) ? offset_[j] : kZero;
-    }
 
     /**
      * 解算一帧。
@@ -232,62 +154,6 @@ public:
                const std::vector<glm::mat4>& world, const std::vector<glm::mat4>& restWorld,
                const ChainTuning& tuning, float dt);
 
-    /**
-     * 本帧的**身体碰撞体**（世界空间胶囊）。调用方每帧重建：
-     * 骨骼是会动的，缓存上一帧的胶囊等于用旧身体去撞新布面。
-     */
-    void SetColliders(std::vector<Capsule> capsules) noexcept {
-        colliders_ = std::move(capsules);
-    }
-
-    /**
-     * 每节链骨的**布面采样点**：相对自己骨骼原点的偏移（骨骼局部系，米）与该点的半径余量。
-     *
-     * 这是碰撞检测能不能算对的关键：实测裙摆布面重心相对骨骼原点是 0.19~0.93 m，
-     * 而关节间距只有 0.9~1.1 m —— 在关节上判穿透，位置本身就是错的。
-     * 两条数组都按链下标对齐；短了的部分按「没有采样点」处理（不碰撞）。
-     */
-    void SetSurface(std::vector<SurfaceSample> samples) noexcept {
-        surface_ = std::move(samples);
-    }
-
-    /** 旧接口：球探针（`collision == 0` 时仍然使用）。 */
-    /**
-     * Tell the solver where the legs are, so the hem gets pushed outward by them.
-     *
-     * Without this the skirt only reacts to the ROOT's acceleration (start, turn,
-     * landing) and is blind to the legs swinging inside it - so the leg comes through
-     * the surface while the cloth does not move at all, which reads as "the skirt is
-     * rigid". Points are world space; `radius` is the effective leg thickness in metres.
-     */
-    void SetLegProbes(const std::vector<glm::vec3>& points, float radius) {
-        legPoints_ = points;
-        legRadii_.assign(points.size(), radius);
-        legRadius_ = radius;
-    }
-
-    /**
-     * Extra probes with their OWN radius (hands, props, whatever else pokes the cloth).
-     *
-     * A single radius for every probe is wrong by a factor of two: a thigh is ~11 cm
-     * across, a wrist is ~5. Feeding the hands in at thigh radius made the hem balloon
-     * out wherever an arm swung past it during a run - measured as the whole skirt
-     * flaring into a ball in the front view. The radius belongs to the probe, not to
-     * the mesh that owns the chain.
-     */
-    void AddProbes(const std::vector<glm::vec3>& points, float radius) {
-        for (const glm::vec3& p : points) {
-            legPoints_.push_back(p);
-            legRadii_.push_back(radius);
-        }
-    }
-
-    /** Drop every probe; call before rebuilding the set each frame. */
-    void ClearProbes() {
-        legPoints_.clear();
-        legRadii_.clear();
-    }
-
     [[nodiscard]] bool active() const noexcept { return !angle_.empty(); }
 
     // 微动用的内部时钟（秒）。跨帧累加，静止时也走，所以"不动"的姿势里链仍在呼吸。
@@ -300,28 +166,8 @@ private:
     // stays answerable from a debug dump.
     std::vector<glm::vec3> angle_;
     std::vector<glm::vec3> omega_;
-    // 每节的**平移**偏置（米，父空间），由碰撞在"旋转解不开"时累积。
-    //
-    // 为什么需要它：碰撞用「绕关节转」把布面点推出去，但杠杆臂与推出方向平行时
-    // `PushToAngularCorrection` 返回 ≈0（沿杠杆推是转不出来的）。实测 run f=2.0
-    // 的 joint 11（`スカート４-２`）被手胶囊插进 6.6 cm，而每步修正只有 0.003 rad、
-    // 角度只到 0.13（远低于 0.6 夹紧）——不是饱和，是几何上转不动。只能平移。
-    //
-    // 代价：平移会把相邻裙片的接缝拉开。所以只对**叶子关节**（链末节）给，且限幅
-    // 到几厘米——那是"手把布压出一个凹坑"的形状，比手直接穿出裙面好得多。
-    std::vector<glm::vec3> offset_;
     std::vector<glm::vec3> prevRootPos_;
-    glm::vec3              prevRootUp_{0.0f, 1.0f, 0.0f};
     glm::vec3              prevRootVel_{0.0f};
-    std::vector<glm::vec3> prevProbePos_;
-    // 胶囊碰撞体与布面采样点（见 SetColliders / SetSurface）。
-    std::vector<Capsule>       colliders_;
-    std::vector<SurfaceSample> surface_;
-
-    // Leg sample points for the cloth-vs-leg push, refreshed every frame by the caller.
-    std::vector<glm::vec3> legPoints_;
-    std::vector<float>     legRadii_;
-    float                  legRadius_ = 0.0f;   // max radius, kept for the quick empty test
     bool                   primed_ = false;
 };
 

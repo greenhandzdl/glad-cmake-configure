@@ -2,6 +2,8 @@ module;
 
 #include "gldx/gmf.hpp"
 
+#include <algorithm>
+
 module gldx;
 
 namespace gldx {
@@ -31,7 +33,8 @@ glm::vec3 BonePosition(const Skeleton& skeleton, int bone) {
 
 } // namespace
 
-void RiggedModel::Upload(LoadedSkinnedModelData&& data, const RigProfile* rig) {
+void RiggedModel::Upload(LoadedSkinnedModelData&& data, const RigProfile* rig,
+                         std::span<const std::uint32_t> dynamicMeshes) {
     RenderContext::AssertRenderThread("RiggedModel::Upload");
 
     skeleton_   = std::move(data.skeleton);
@@ -231,7 +234,9 @@ void RiggedModel::Upload(LoadedSkinnedModelData&& data, const RigProfile* rig) {
     // ---- GPU meshes ------------------------------------------------------
     meshes_.resize(data.meshes.size());
     for (std::size_t i = 0; i < data.meshes.size(); ++i) {
-        meshes_[i].Upload(std::move(data.meshes[i]));
+        const bool dynamic = std::find(dynamicMeshes.begin(), dynamicMeshes.end(),
+                                       static_cast<std::uint32_t>(i)) != dynamicMeshes.end();
+        meshes_[i].Upload(std::move(data.meshes[i]), dynamic);
     }
 
     // ---- the 1x1 dummies -------------------------------------------------

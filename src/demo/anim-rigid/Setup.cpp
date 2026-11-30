@@ -4,6 +4,7 @@ import gldx;
 #include "MmdNaming.h"
 #include "Report.h"
 #include "Setup.h"
+#include "ParticleCloth.h"
 
 #include <algorithm>
 #include <cmath>
@@ -244,246 +245,6 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
         }
     }
 
-    // ---- 碰撞建模用的静态统计（一次性，`GLDX_COLLSTAT`） ----
-    //
-    // 已有的"碰撞"是把腿/手当成几个**球**、并且检测的是**骨骼关节点**：布面到底
-    // 离那根骨骼多远、身体每段到底多粗，从来没有量过。胶囊体方案要求这两个量，
-    // 而它们都能从网格本身推出来（顶点位置 + 蒙皮权重），不必手调。
-    //
-    // 这里量两件事：
-    //   · 每根骨骼的"包裹半径"：被它主导的顶点到它绑定原点的距离分位数
-    //     （p50 是典型皮肤厚度，p90 是这段肢体的外缘，max 会被装饰件拉飞）；
-    //   · 裙摆每根骨骼的布面偏移：布面顶点重心相对骨骼原点的位移。现有解算把
-    //     碰撞算在关节上，而这个偏移就是"算错位置"的量级。
-    if (std::getenv("GLDX_COLLSTAT")) {
-        const auto& bones = data.skeleton.bones();
-        // rig 单位 -> 米。下面所有半径/偏移都在 rig 单位里，这个系数是唯一的换算。
-        std::fprintf(stderr, "[collstat] unitScale=%.6f\n",
-                     (double)character.model.unitScale());
-        struct Stat { std::size_t n = 0; std::vector<float> r, rad; glm::vec3 sum{0.0f}; };
-        std::vector<Stat> st(bones.size());
-        // 布料骨骼（裙/发/尾）必须排除：这份资产的裙摆顶点**蒙在大腿骨上**
-        // （AGENTS.md 记过），不排除的话"大腿半径"量到的是裙摆的外缘。
-        std::vector<char> isCloth(bones.size(), 0);
-        for (int kind : {(int)gldx::RigChainKind::Skirt, (int)gldx::RigChainKind::Hair,
-                         (int)gldx::RigChainKind::Tail}) {
-            const auto& ch = character.rig.chains[kind];
-            for (int i = 0; i < ch.count; ++i)
-                if (ch.bones[i] >= 0) isCloth[(std::size_t)ch.bones[i]] = 1;
-        }
-        // 每根骨的"骨轴"：指向它第一个子骨的方向（没有子骨就退回父->自己）。
-        std::vector<glm::vec3> boneAxis(bones.size(), glm::vec3(0.0f, 1.0f, 0.0f));
-        for (std::size_t i = 0; i < bones.size(); ++i) {
-            int child = -1;
-            for (std::size_t c = 0; c < bones.size(); ++c)
-                if (bones[c].parent == (int)i) { child = (int)c; break; }
-            const glm::vec3 o(data.skeleton.RestWorld((int)i)[3]);
-            glm::vec3 dir(0.0f);
-            if (child >= 0) dir = glm::vec3(data.skeleton.RestWorld(child)[3]) - o;
-            if (glm::length(dir) < 1e-4f && bones[i].parent >= 0)
-                dir = o - glm::vec3(data.skeleton.RestWorld(bones[i].parent)[3]);
-            if (glm::length(dir) > 1e-5f) boneAxis[i] = glm::normalize(dir);
-        }
-        for (const gldx::SkinnedVertex& v : character.probeVerts) {
-            int dom = -1;
-            float best = 0.0f;
-            for (int k = 0; k < 4; ++k) {
-                if (v.boneWeight[k] > best) { best = v.boneWeight[k]; dom = (int)v.boneIndex[k]; }
-            }
-            if (dom < 0 || (std::size_t)dom >= st.size()) continue;
-            if (isCloth[(std::size_t)dom]) continue;
-            const glm::vec3 d = glm::vec3(v.position) - glm::vec3(data.skeleton.RestWorld(dom)[3]);
-            st[(std::size_t)dom].n++;
-            st[(std::size_t)dom].sum += d;
-            st[(std::size_t)dom].r.push_back(glm::length(d));
-            // 到**骨轴**的垂距才是肢体粗细；到骨骼原点的距离主要反映骨长。
-            const glm::vec3 axis = boneAxis[(std::size_t)dom];
-            st[(std::size_t)dom].rad.push_back(glm::length(d - axis * glm::dot(d, axis)));
-        }
-        auto pct = [](std::vector<float>& a, float p) {
-            if (a.empty()) return 0.0f;
-            const std::size_t k = std::min(a.size() - 1, (std::size_t)(p * (float)a.size()));
-            std::nth_element(a.begin(), a.begin() + (long)k, a.end());
-            return a[k];
-        };
-        auto report = [&](int b, const char* slot) {
-            if (b < 0 || (std::size_t)b >= st.size()) return;
-            Stat& s = st[(std::size_t)b];
-            if (s.n == 0) return;
-            const float a50 = pct(s.rad, 0.50f), a90 = pct(s.rad, 0.90f);
-            const float len = glm::length(s.sum) / (float)std::max<std::size_t>(s.n, 1);
-            std::fprintf(stderr,
-                         "[collstat] %-10s bone %3d '%s' n=%5zu  radius50=%.3f radius90=%.3f  dist=%.3f\n",
-                         slot, b, bones[(std::size_t)b].name.c_str(), s.n, (double)a50,
-                         (double)a90, (double)len);
-        };
-        report(character.rig.hips, "hips");
-        report(character.rig.spine, "spine");
-        report(character.rig.chest, "chest");
-        report(character.rig.head, "head");
-        for (int sd = 0; sd < gldx::kRigSides; ++sd) {
-            const char* side = (sd == 0) ? ".L" : ".R";
-            report(character.rig.legUp[sd], sd == 0 ? "legUp.L" : "legUp.R");
-            report(character.rig.legLow[sd], sd == 0 ? "legLow.L" : "legLow.R");
-            report(character.rig.foot[sd], sd == 0 ? "foot.L" : "foot.R");
-            report(character.rig.armUp[sd], sd == 0 ? "armUp.L" : "armUp.R");
-            report(character.rig.armLow[sd], sd == 0 ? "armLow.L" : "armLow.R");
-            report(character.rig.hand[sd], sd == 0 ? "hand.L" : "hand.R");
-            (void)side;
-        }
-        const auto& sk = character.rig.chains[static_cast<int>(gldx::RigChainKind::Skirt)];
-        for (int i = 0; i < sk.count; ++i) {
-            const int b = sk.bones[i];
-            if (b < 0 || (std::size_t)b >= st.size() || st[(std::size_t)b].n == 0) continue;
-            Stat& s = st[(std::size_t)b];
-            const glm::vec3 meanOff = s.sum / (float)s.n;
-            float spacing = 0.0f;
-            const glm::vec3 origin(data.skeleton.RestWorld(b)[3]);
-            const glm::vec3 parentOrigin = (i > 0)
-                ? glm::vec3(data.skeleton.RestWorld(sk.bones[i - 1])[3]) : origin;
-            spacing = glm::length(origin - parentOrigin);
-            std::fprintf(stderr,
-                         "[collstat] skirt[%2d] bone %3d n=%5zu  surfOff=%.3f  jointSpacing=%.3f  off/spacing=%.2f\n",
-                         i, b, s.n, (double)glm::length(meanOff), (double)spacing,
-                         (double)(spacing > 1e-5f ? glm::length(meanOff) / spacing : 0.0f));
-        }
-    }
-
-    // ---- 每条链每节的**布面采样点**（骨骼局部系）----
-    //
-    // 两个坑都已经踩过，别再重走：
-    //
-    // ① **不能用 `probeVerts`**（它按 `total/20000` 抽稀过）：实测每根裙骨只剩 4~5 个
-    //    样本，k-means 聚出来的"簇"是乱的（|off| 到 2.3 m，而裙片只有 0.4 m 长）。
-    //    必须用**完整网格** —— 这里在 `model.Upload(std::move(data))` 之前跑，所以 `data`
-    //    还在手上。
-    // ② **不能按"主导骨"分组**：这份资产的裙摆顶点跨骨分布很散，一根裙骨的顶点在空间
-    //    上横跨整圈裙摆。正确的语义是「这根骨负责空间上离它最近的那片布」，所以还要按
-    //    点到此骨**骨段**的距离筛一遍。
-    //
-    // 每根骨铺多个小点（点数按斑块大小自适应），每点半径只是**布料厚度**；早期版本
-    // 用"一个点 + 斑块尺寸做半径"，结果每个点都和身体相撞（depth 0.7~1.3 m）
-    // 把整圈裙摆卷到了腰上。
-    // 采样点密度：**按间距**而不是按面积开方。
-    //
-    // 旧式 `ceil(sqrt(diag / 0.07))` 在 diag≈0.3 m 的一片裙面上只给出 3 个点
-    // （0.3/0.07=4.3，开方 2.07，向上取整 3），间距约 10 cm —— 而手胶囊半径只有
-    // 5.5~6 cm，手正好落在两个采样点中间时**根本检测不到**：结算 600 步后
-    // `handToSkirtCloth` 仍有 −5.87 cm（run f=2.0，joint 11 与手胶囊 #7）。
-    // 改成 `ceil(diag / spacing)`，沿斑块直径铺点，间距直接可控。
-    constexpr int   kMaxSamplesPerJoint = 24;
-    constexpr float kSampleSpacing      = 0.05f;   // 5 cm 一点：小于手胶囊半径
-    constexpr float kClothThickness     = 0.02f;
-    constexpr float kPatchReach         = 0.35f;   // 一根骨负责的布面范围上限
-    {
-        // 骨索引 -> (kind, joint)。一次建表，避免对每根骨都扫一遍全网格。
-        std::vector<std::pair<int, int>> chainOf(data.skeleton.size(), {-1, -1});
-        for (int kind = 0; kind < gldx::RigChainKindCount; ++kind) {
-            const auto& chain = character.rig.chains[kind];
-            character.chainSurface[kind].clear();
-            for (int i = 0; i < chain.count; ++i) {
-                const int b = chain.bones[i];
-                if (b >= 0 && (std::size_t)b < chainOf.size()) chainOf[(std::size_t)b] = {kind, i};
-            }
-        }
-        // 每根链骨的候选顶点（bind 空间），一次遍历全量顶点建桶。
-        std::vector<std::vector<glm::vec3>> bucket(data.skeleton.size());
-        for (const gldx::SkinnedMeshData& mesh : data.meshes) {
-            for (const gldx::SkinnedVertex& v : mesh.vertices) {
-                for (int k = 0; k < 4; ++k) {
-                    if (v.boneWeight[k] <= 0.05f) continue;
-                    const std::size_t bi = v.boneIndex[k];
-                    if (bi >= bucket.size()) continue;
-                    if (chainOf[bi].first < 0) continue;   // 不是链骨
-                    bucket[bi].push_back(glm::vec3(v.position));
-                }
-            }
-        }
-        for (int kind = 0; kind < gldx::RigChainKindCount; ++kind) {
-            const auto& chain = character.rig.chains[kind];
-            auto& samples = character.chainSurface[kind];
-            for (int i = 0; i < chain.count; ++i) {
-                const int b = chain.bones[i];
-                if (b < 0 || (std::size_t)b >= data.skeleton.size()) continue;
-                if (bucket[(std::size_t)b].empty()) continue;
-                const glm::mat4& restWorld = data.skeleton.RestWorld(b);
-                const glm::mat4 invRest = glm::inverse(restWorld);
-                // 这根骨的骨段（bind 空间）：自己 -> 第一个子骨。
-                glm::vec3 segA(restWorld[3]);
-                glm::vec3 segB = segA + glm::normalize(glm::vec3(restWorld[0])) * 0.15f;
-                {
-                    int child = -1;
-                    for (std::size_t c = 0; c < data.skeleton.size(); ++c)
-                        if (data.skeleton.bones()[c].parent == b) { child = (int)c; break; }
-                    if (child >= 0) segB = glm::vec3(data.skeleton.RestWorld(child)[3]);
-                    if (glm::length(segB - segA) < 1e-4f)
-                        segB = segA + glm::normalize(glm::vec3(restWorld[0])) * 0.15f;
-                }
-                // 按到骨段的距离筛出这一片，再换成骨骼局部系。
-                std::vector<glm::vec3> pts;
-                pts.reserve(bucket[(std::size_t)b].size());
-                for (const glm::vec3& wp : bucket[(std::size_t)b]) {
-                    if (glm::length(wp - gldx::ClosestPointOnSegment(segA, segB, wp)) > kPatchReach)
-                        continue;
-                    pts.push_back(glm::vec3(invRest * glm::vec4(wp, 1.0f)));
-                }
-                if (pts.empty()) continue;
-                // 斑块尺寸决定切几块。
-                glm::vec3 lo = pts[0], hi = pts[0];
-                for (const glm::vec3& p : pts) { lo = glm::min(lo, p); hi = glm::max(hi, p); }
-                const float diag = glm::length(hi - lo);
-                const int want = std::clamp((int)std::ceil(diag / kSampleSpacing), 1,
-                                            kMaxSamplesPerJoint);
-                // k-means（固定迭代次数，初值按顶点序均匀取，结果与运行次数无关）。
-                std::vector<glm::vec3> c((std::size_t)want);
-                for (int k = 0; k < want; ++k)
-                    c[(std::size_t)k] = pts[(std::size_t)((float)k / (float)want * (float)pts.size()) % pts.size()];
-                for (int iter = 0; iter < 8; ++iter) {
-                    std::vector<glm::vec3> sum((std::size_t)want, glm::vec3(0.0f));
-                    std::vector<int> cnt((std::size_t)want, 0);
-                    for (const glm::vec3& p : pts) {
-                        int bi = 0;
-                        float bd = 1e9f;
-                        for (int k = 0; k < want; ++k) {
-                            const float d = glm::dot(p - c[(std::size_t)k], p - c[(std::size_t)k]);
-                            if (d < bd) { bd = d; bi = k; }
-                        }
-                        sum[(std::size_t)bi] += p;
-                        cnt[(std::size_t)bi]++;
-                    }
-                    for (int k = 0; k < want; ++k)
-                        if (cnt[(std::size_t)k] > 0)
-                            c[(std::size_t)k] = sum[(std::size_t)k] / (float)cnt[(std::size_t)k];
-                }
-                for (int k = 0; k < want; ++k) {
-                    gldx::SurfaceSample s;
-                    s.joint  = i;
-                    s.offset = c[(std::size_t)k];
-                    s.radius = kClothThickness;
-                    samples.push_back(s);
-                }
-                if (std::getenv("GLDX_SURFDBG"))
-                    std::fprintf(stderr,
-                                 "[surfdbg] k=%d i=%2d bone=%3d pts=%5zu want=%d maxOff=%.3f\n",
-                                 kind, i, b, pts.size(), want,
-                                 (double)glm::length(glm::max(glm::abs(c[0]), glm::abs(c[(std::size_t)(want - 1)]))));
-            }
-            if (std::getenv("GLDX_COLLSTAT") && chain.count > 0) {
-                float mn = 1e9f, mx = -1e9f;
-                for (const gldx::SurfaceSample& s : character.chainSurface[kind]) {
-                    const float o = glm::length(s.offset);
-                    mn = std::min(mn, o);
-                    mx = std::max(mx, o);
-                }
-                std::fprintf(stderr,
-                             "[collstat] chain kind=%d joints=%d samples=%zu  off %.3f..%.3f m (cloth=%.3f)\n",
-                             kind, chain.count, character.chainSurface[kind].size(),
-                             character.chainSurface[kind].empty() ? 0.0 : (double)mn,
-                             character.chainSurface[kind].empty() ? 0.0 : (double)mx,
-                             (double)kClothThickness);
-            }
-        }
-    }
     if (std::getenv("GLDX_MESHDOM")) {
         for (std::size_t mi = 0; mi < data.meshes.size(); ++mi) {
             const gldx::SkinnedMeshData& mesh = data.meshes[mi];
@@ -503,7 +264,8 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
                              data.skeleton.bones()[best].name.c_str(), bestN);
         }
     }
-    character.model.Upload(std::move(data), &character.rig);
+    ExtractParticleCloth(character, data, character.particleClothRequested);
+    character.model.Upload(std::move(data), &character.rig, character.dynamicClothMeshes);
     const gldx::RiggedModel& model = character.model;
     if (!model.ready()) {
         character.error = "the file carried no skinned mesh";
@@ -918,24 +680,6 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
         // -acc 滞后。没有这一项时，原地走的 demo 驱动量恒为 0。
         skirtTune.inertia  = 0.20f;
         skirtTune.inertiaZ = 0.045f;
-        // 腿扫过时把下摆拖着走（m/s -> rad）。这是"走路时裙子在动"的主要来源。
-        skirtTune.probeDrag = 1.10f;
-        // 步态驱动（m -> rad）。膝盖前后摆约 ±0.16 m，乘 2.6 得到约 ±0.4 rad 的摆动。
-        skirtTune.gaitDrive = 2.60f;
-        // ---- 胶囊碰撞（布面采样点 vs 身体胶囊，含手）----
-        //
-        // **默认开**。旧路径（球探针推关节角度）保留在 `collision == 0` 那条分支里，
-        // `GLDX_NOCAPSULE=1` 可以退回去做 A/B。
-        //
-        // 历史：先默认关过一轮，理由是座姿开着碰撞时整个人在画面里变了位置——那是
-        // "链序号当骨骼索引"那个 bug 的连带现象，修掉之后不再出现（见
-        // doc/developer/cloth-collision.md 第 9 节）。
-        skirtTune.collision = 1;
-        skirtTune.collisionMaxRad = 0.45f;   // 每帧单点最大修正；实测提到 0.60 结果一模一样（见 doc 第 11 节）
-        // A/B 开关：`GLDX_NOCAPSULE=1` 退回旧的球探针路径（回归对照用）。
-        if (const char* nc = std::getenv("GLDX_NOCAPSULE")) {
-            if (nc[0] == '1') skirtTune.collision = 0;
-        }
         t[static_cast<int>(RigChainKind::Skirt)] = skirtTune;
         t[static_cast<int>(RigChainKind::Hair)]  = gldx::ChainTuning{0.13f, 0.970f, 0.18f};
         t[static_cast<int>(RigChainKind::Tail)]  = gldx::ChainTuning{0.12f, 0.965f, 0.12f};

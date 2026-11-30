@@ -38,6 +38,7 @@ layout(location = 6) in vec4 aBoneWeight;
 
 uniform mat4 uBones[254];
 uniform mat4 uViewProj;
+uniform int  uDynamicCloth;
 
 out vec3 vWorldPos;
 out vec3 vNormal;
@@ -56,6 +57,11 @@ void main() {
     // mat3(skin) is only a rotation+uniform-scale block (every bone matrix is
     // rigid times the same root scale), so normalising afterwards is exact.
     vNormal = normalize(mat3(skin) * aNormal);
+    if (uDynamicCloth != 0) {
+        world = vec4(aPosition, 1.0);
+        vWorldPos = aPosition;
+        vNormal = aNormal;
+    }
     vUv = aTexCoord;
     gl_Position = uViewProj * world;
 }

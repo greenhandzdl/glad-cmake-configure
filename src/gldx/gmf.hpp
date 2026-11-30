@@ -38,6 +38,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <queue>
 #include <shared_mutex>

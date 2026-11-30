@@ -28,6 +28,8 @@ set(GLDX_SOURCES
     anim/RiggedModel.cpp
     anim/GroundContact.cpp
     anim/ClothCollision.cpp
+    anim/ClothProxy.cpp
+    anim/ClothSolver.cpp
     anim/SecondaryMotion.cpp
     assets/ModelCache.cpp
     anim/ProceduralWalk.cpp

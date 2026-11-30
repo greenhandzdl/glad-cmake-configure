@@ -102,7 +102,6 @@ import gldxcli;
 #include "MmdNaming.h"
 #include "Tunings.h"
 #include "Character.h"
-#include "ClothProbes.h"
 #include "Probes.h"
 #include "AssetBorrow.h"
 #include "HudPass.h"
@@ -117,12 +116,9 @@ import gldxcli;
 using anim::Action;
 using anim::AcesFilm;
 using anim::Character;
-using anim::ClothProbes;
-using anim::ComputeGaitSwing;
 using anim::DisplayColor;
 using anim::Clamp01;
 using anim::Ease01;
-using anim::GaitSwing;
 using anim::GaitTuning;
 using anim::Segment01;
 using anim::SkinPass;
@@ -131,7 +127,6 @@ using anim::WalkHudPass;
 using anim::BorrowMaterialMaps;
 using anim::MakeSolidDesc;
 using anim::kBounceColor;
-using anim::BuildClothProbes;
 using anim::ProbeHairTip;
 using anim::ProbeLimbsAndHands;
 using anim::ProbePenetration;
@@ -261,13 +256,15 @@ constexpr const char* kDefaultModel = "src/assets/models/aigei/Lamy_Idol_Mark2_1
 int main(int argc, char** argv) {
     const gldx::cli::Flags flags(argc, argv, {"hud", "walk", "ground", "wireframe", "maps", "normalmap", "report", "trace", "allparts", "twoside"},
                                  {"model", "speed", "fov", "yaw", "pitch", "distance", "freeze-at",
-                                  "target-y", "action", "naming", "hide-mat", "only-mat"},
+                                  "target-y", "action", "naming", "hide-mat", "only-mat", "cloth"},
                                  "anim-rigid");
     // ---- 碰撞几何层的已知答案自检（`GLDX_COLLTEST=1`） ----
     //
     // 纯数学、不需要 GL/窗口，所以放在建窗之前：CI 上也能跑，失败会当场点名是哪一条。
     if (std::getenv("GLDX_COLLTEST")) {
-        const std::string fail = gldx::ClothCollisionSelfTest();
+        const std::string fail = gldx::ClothCollisionSelfTest() +
+                                 gldx::ClothProxySelfTest() +
+                                 gldx::ClothSolver::SelfTest();
         if (fail.empty()) {
             std::fprintf(stderr, "[colltest] all cases passed\n");
         } else {
@@ -329,6 +326,11 @@ int main(int argc, char** argv) {
                          action.c_str());
         }
     }
+    const std::string clothMode = flags.string("cloth", "particle");
+    if (clothMode != "legacy" && clothMode != "particle") {
+        std::fprintf(stderr, "[anim-rigid] unknown --cloth '%s'; using particle (known: legacy, particle)\n",
+                     clothMode.c_str());
+    }
     const std::string modelPath = flags.string("model", kDefaultModel);
 
     gldx::win::WindowDesc desc;
@@ -344,6 +346,7 @@ int main(int argc, char** argv) {
     renderer.Init();
 
     Character character;
+    character.particleClothRequested = clothMode == "particle";
 
     // Stage A on a worker thread; the future is drained inside the frame loop so
     // a 30 MB parse never stalls the first frames (the window is already up).

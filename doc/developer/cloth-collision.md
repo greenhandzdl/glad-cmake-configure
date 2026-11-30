@@ -525,3 +525,58 @@ Procedural*.{h,cpp} 逐字节回到线上版本），改由**布面让位**来�
 | `GLDX_SLEEVEMARGIN` | 0.07 | 前臂袖片余量（米） |
 | `GLDX_INPULL` | 0.6 | 朝内收的力度系数 |
 | `GLDX_INMAX` | 0.03 | 单轮单骨内收上限（米） |
+
+## 14. 第六轮：粒子布替代角度链（2026-11-30）
+
+§8–§13 的角度链路线（`ChainSolver` 推角度）停在「run 剩 1.75 cm 转不动」：杠杆臂与推出方向
+平行时旋转无解，平移兜底会撕接缝（§12.3）。本轮换成**真粒子布**：`src/gldx/anim/ClothSolver.{h,cpp}`
+（XPBD：结构/剪切/弯曲距离约束，2×1/120 子步，5 次 Gauss-Seidel），demo 侧 `ParticleCloth.cpp`
+在加载期把裙/袖网格按重心坐标嵌进仿真三角形，每帧只回写被嵌顶点。
+
+- **碰撞**：胶囊 + 原生 OBB；点-胶囊与边-胶囊（边桥接，防三角形中点漏检）；每子步修正夹上限
+  `maxCollisionPush=0.02`——深初始穿透（弯腿姿态 vs 站立 rest 锥）必须渐进解出，一次性推满会把
+  粒子 teleport 进皱褶局部极小；穿透深于厚度时法向回退到 rest 径向（防 wrap-under  limb）。
+- **形状目标**（`SetShapeTargets`）：腰 pin 只固定位置不固定张角，纯距离约束下锥体会塌成帘子；
+  加每粒子软弹簧拉回 authored 锥。**携带方式只能是髋的平移**（`rest + hipsMove` 且
+  `goal.y ≥ 0.03`，下摆铺地不穿地）：锥体在重力下挂在腰上，不焊在骨盆帧上。但注意这一条
+  单独治不好 sit 桶状——改成 translation-only 之后 v6 仍是桶，真根因在下一条。
+- **空间坑（sit 桶状的真根因）**：两层。① `restWorld()` 在 Stage-A 抽取期是空的、且不含
+  `Mat4()` 的 0.1 缩放 ⇒ bind root 必须在 `RunParticleCloth` 里懒初始化为
+  `Mat4() * restWorld()[hips]`。② 更隐蔽的一层：`ComputeWorld(pose, Mat4())` **不含
+  palette 级的竖直位移**（sit 下沉 ≈0.8 m、地面 lift、避让推量），而 pin 与被画顶点活在
+  palette 空间（`palette[i] * restWorld[i]`）。碰撞体与形状目标若取自 `ComputeWorld`，sit 时
+  碰撞体停在站立高度（y 0.85–1.57）而 pin 在坐姿（0.31–0.52），目标等于站立锥，把下摆抬到
+  胸口围成桶。消融证据：`GLDX_NOCOLL` 下桶状照旧 ⇒ 碰撞不是抬升者；`GLDX_NOSHAPE` 下摆落回
+  但仍不铺地 ⇒ 抬升有一半来自目标；`worldMatrices()` 改成 `palette[i] * restWorld[i]` 后碰撞体
+  立刻回到坐姿高度（手臂胶囊 y 0.32→0.20），粒子铺在腰 pin 之下。这三个 scratch 旋钮用完已删；
+  取证钩子只留 `GLDX_NO_CLOTH`（整布关闭）与 `GLDX_CLOTHSTAT`（冻结帧解算统计）。
+- **确定性**：冻结时 `Reset + Settle(600)`（步数与墙钟无关）；sit 两次运行 `cmp` 差 0 字节；
+  `GLDX_COLLTEST=1` 全过；自有代码零告警。
+- **性能**（`GLDX_PROFILE=1`，800k 顶点 PMX）：`cloth=0.02–0.03 ms`——粒子布本身可忽略；
+  `palette=20–22 ms` 是这份资产每帧 CPU 蒙皮/上传的既有成本（与布无关），`total≈30 ms`（≈33 fps）。
+- **收口验证（v7 快照）**：sit 裙锥铺在折腿周围（无桶状、无倒翻），walk/crouchwalk 目视无回归
+  （数值上只多了把地面 lift 纳入碰撞体空间这一项）；HUD `54 draws`、`--off ground` 时 `53 draws`
+  （差恰为地面一笔，布不增加 draw 提交）；sit 冻结帧 A/A `cmp` 0 字节；`GLDX_COLLTEST=1` 全过；
+  `rig: 20/20 slots bound`；九动作体检表无 SINKS/FLOATS；`crouch == crouchwalk@phase 0` 恒等式
+  两端皆 0；自有代码零告警。
+
+## 15. 后记：角度链裙摆路径整体删除（2026-12-01 清理轮）
+
+粒子布接管裙摆后，`ChainSolver` 的碰撞/探针/步态机器只存在于 `!particleCloth` 分支，
+成为不可达代码，本轮全部删除：
+
+- **引擎侧**（`SecondaryMotion.{h,cpp}`）：`SurfaceSample`、`SetColliders`/`SetSurface`/
+  `SetLegProbes`/`AddProbes`/`ClearProbes`/`OffsetAt`、`offset_` 平移兜底，以及
+  `ChainTuning` 的 `probeDrag/collision/collisionSlack/collisionMaxRad/gaitSwingL/gaitSwingR/gaitDrive`。
+  角度链保留纯弹簧滞后（root lean / inertia / breathe / tuck），服务发、尾、耳与 `--cloth 0` 回退。
+- **demo 侧**：`ClothProbes.h` 整文件（`ComputeGaitSwing`/`BuildClothProbes`/`BuildBodyCapsules`）、
+  Setup 的布面采样 k-means 与 `GLDX_COLLSTAT` 统计、PaletteStage 的 yield/gaitLift/skirtLift 三块、
+  ClothStage 的探针/步态/结算诊断（`GLDX_SETTLEINPUT` 等）、Probes 的链上穿透两块。
+- **复用收口**：palette 空间世界矩阵唯一入口 `anim::DrawnWorldsOf(character)`（声明在
+  `Character.h`，定义在 `Probes.cpp`），ParticleCloth 与探针共用，不再有第二份公式。
+
+上文 §2、§9–§13 提到的 `GLDX_*` 旋钮多数已随机制消失；仍有效的取证钩子：
+`GLDX_NO_SECONDARY`（角度链 A/B）、`GLDX_NO_CLOTH`、`GLDX_CLOTHSTAT`、`GLDX_COLLTEST`、
+`GLDX_PEN`/`GLDX_CLOTHPEN`（粒子布穿透量化）。删除后验证：五个动作（sit/walk/crouchwalk/idle/jump）
+冻结帧与删除前基线逐字节全等，`GLDX_COLLTEST=1` 全过，`rig: 20/20`，无 SINKS/FLOATS，
+`crouch == crouchwalk@phase 0` 两端皆 0，自有代码零告警。

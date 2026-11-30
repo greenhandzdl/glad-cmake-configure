@@ -8,6 +8,8 @@
 #include <cmath>
 #include <memory>
 #include <string>
+#include <cstdint>
+#include <utility>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -189,6 +191,26 @@ struct Character {
     // velocity between frames would snap to the target every frame and read as rigid.
     gldx::ChainSolver chainSolvers[gldx::RigChainKindCount];
 
+    struct ClothMeshState {
+        std::uint32_t meshIndex = 0;
+        std::vector<gldx::SkinnedVertex> original;
+        std::vector<gldx::SkinnedVertex> drawn;
+        gldx::ClothPatchBinding binding;
+    };
+    bool particleCloth = false;
+    bool particleClothRequested = true;
+    bool clothSettled = false;
+    std::unique_ptr<gldx::ClothSolver> clothSolver;
+    std::vector<ClothMeshState> clothMeshes;
+    std::vector<std::uint32_t> dynamicClothMeshes;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> clothParticleSamples;
+std::vector<std::uint32_t> clothPins;
+std::vector<std::pair<std::uint32_t, std::uint32_t>> clothPinSamples;
+    glm::mat4 clothShapeBindRoot{1.0f};
+    bool clothShapeValid = false;
+    gldx::ClothProxySet sleeveBindProxies;
+    glm::vec2 clothAvoidance{0.0f};
+
     // Seconds since the previous secondary-motion step, already clamped. Kept separate
     // from the machine's dt because the solver is only valid on a real time step: a
     // frame that loads the model blocks for seconds and would integrate a spring over
@@ -207,15 +229,7 @@ struct Character {
     // Per-kind chain parameters. Values are asset properties (how many panels, how
     // soft), so they live here rather than in the engine - same rule as WalkTuning.
     gldx::ChainTuning chainTune[gldx::RigChainKindCount];
-    // 每条链、每一节的**布面采样点**：相对自己骨骼原点的偏移（骨骼局部系，米）与该点
-    // 的半径余量。加载期从网格统计一次（见 Setup.cpp），逐帧只做一次矩阵乘法。
-    //
-    // 这是碰撞检测能不能算对的前提：实测裙摆布面重心相对骨骼原点是 0.19~0.93 m，
-    // 而关节间距只有 0.9~1.1 m——在关节上判穿透，位置本身就已经错了。
-    std::vector<gldx::SurfaceSample> chainSurface[gldx::RigChainKindCount];
 
-    float gaitSwingL = 0.0f;   // 左膝相对左髋的前向位移（米）
-    float gaitSwingR = 0.0f;
     float sitRise    = 0.0f;
     // MMD `捩`（twist）bones that sit directly under the UPPER arm instead of the
     // forearm. Gloves and cuffs are weighted to them, so unless they are rotated with
@@ -402,5 +416,16 @@ inline float VerticalShiftFor(const Character& c, Action a, float t, float solve
     // exactly 1 there, and 1*x + 0*y is x in IEEE arithmetic.
     return weight * solvedLift + (1.0f - weight) * flight;
 }
+
+// The DRAWN state, not the posed state.
+//
+// palette[i] = model * world_rig * restWorld(i)^-1, so palette[i] * restWorld(i) is
+// the model-space world matrix of bone i - the same matrix the vertex shader
+// consumes. Everything that measures or collides against the DRAWN character (cloth
+// pins, colliders, shape goals, penetration probes) must use this instead of
+// ComputeWorld(pose), which misses every palette-level shift (sit drop, ground lift,
+// avoidance pushes) - that mismatch once left colliders and shape goals a standing
+// pose above a seated waistband.
+std::vector<glm::mat4> DrawnWorldsOf(const Character& character);
 
 }  // namespace anim

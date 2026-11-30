@@ -249,6 +249,8 @@ public:
             }
 
             for (std::size_t mi = 0; mi < model.meshes().size(); ++mi) {
+                skin_->Set("uDynamicCloth",
+                           character_.particleCloth && model.meshes()[mi].dynamic() ? 1 : 0);
                 const int matIndex = (mi < meshMat.size()) ? meshMat[mi] : -1;
 
                 if (view_.hideMaterial >= 0 && matIndex == view_.hideMaterial) continue;

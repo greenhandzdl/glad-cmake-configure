@@ -99,6 +99,8 @@ export {
 #include "gldx/anim/AnimStateMachine.h"
 #include "gldx/anim/GroundContact.h"
 #include "gldx/anim/ClothCollision.h"
+#include "gldx/anim/ClothProxy.h"
+#include "gldx/anim/ClothSolver.h"
 #include "gldx/anim/SecondaryMotion.h"
 #include "gldx/anim/RiggedModel.h"
 

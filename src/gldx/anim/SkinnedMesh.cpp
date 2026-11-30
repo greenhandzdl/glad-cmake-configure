@@ -6,13 +6,16 @@ module gldx;
 
 namespace gldx {
 
-void SkinnedMesh::Upload(SkinnedMeshData&& data) {
+void SkinnedMesh::Upload(SkinnedMeshData&& data, bool dynamic) {
     RenderContext::AssertRenderThread("SkinnedMesh::Upload");
 
+    dynamic_ = dynamic;
     vertexCount_ = data.vertices.size();
     indexCount_ = data.indices.size();
+    if (dynamic_) vertices_.assign(data.vertices.begin(), data.vertices.end());
 
-    vbo_.Create(GL_ARRAY_BUFFER, std::span<const SkinnedVertex>(data.vertices));
+    vbo_.Create(GL_ARRAY_BUFFER, std::span<const SkinnedVertex>(data.vertices),
+                dynamic_ ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
     if (!data.indices.empty()) {
         ebo_.Create(GL_ELEMENT_ARRAY_BUFFER, std::span<const std::uint32_t>(data.indices));
     }
@@ -36,6 +39,15 @@ void SkinnedMesh::Upload(SkinnedMeshData&& data) {
     }
 
     vao_.Unbind();
+    vbo_.Unbind(GL_ARRAY_BUFFER);
+}
+
+void SkinnedMesh::UpdateVertices(std::span<const SkinnedVertex> vertices) {
+    RenderContext::AssertRenderThread("SkinnedMesh::UpdateVertices");
+    if (!dynamic_ || !vbo_.valid() || vertices.size() != vertexCount_) return;
+    vertices_.assign(vertices.begin(), vertices.end());
+    vbo_.Bind(GL_ARRAY_BUFFER);
+    vbo_.SubData(std::span<const SkinnedVertex>(vertices_));
     vbo_.Unbind(GL_ARRAY_BUFFER);
 }
 

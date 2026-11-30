@@ -41,6 +41,8 @@
  */
 
 #include <cstddef>
+#include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -85,7 +87,8 @@ public:
     // obviously, keeps Upload's cost from depending on how many times a caller
     // looked at the rig. Pass std::nullopt (or omit) and Upload classifies once
     // itself; that is correct, just not free.
-    void Upload(LoadedSkinnedModelData&& data, const RigProfile* rig = nullptr);
+    void Upload(LoadedSkinnedModelData&& data, const RigProfile* rig = nullptr,
+                std::span<const std::uint32_t> dynamicMeshes = {});
 
     [[nodiscard]] bool ready() const noexcept { return !meshes_.empty(); }
     [[nodiscard]] const std::string& sourcePath() const noexcept { return sourcePath_; }
@@ -93,6 +96,7 @@ public:
     // ---- geometry ---------------------------------------------------------
     [[nodiscard]] const Skeleton& skeleton() const noexcept { return skeleton_; }
     [[nodiscard]] const std::vector<SkinnedMesh>& meshes() const noexcept { return meshes_; }
+    [[nodiscard]] std::vector<SkinnedMesh>& meshes() noexcept { return meshes_; }
 
     [[nodiscard]] std::size_t vertexCount() const noexcept { return vertexCount_; }
     [[nodiscard]] std::size_t triangleCount() const noexcept { return triangleCount_; }
