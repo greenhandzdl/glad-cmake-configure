@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <vector>
 
@@ -57,93 +58,133 @@ void BuildGroundPalette(Character& character, View& view, const gldx::RiggedMode
     // 读起来像“伸手去够东西”，与线上版本的自然垂臂步态明显不同（用户要求动作不变）。
     //
     // 所以这里反方向做：**手臂姿态与 pose 完全不改**，只在调色板层让裙片让位。
-    // 判据沿用 `GLDX_PEN` 的那一条：胶囊表面到裙面采样点的间隙为负时，把该裙骨推开。
-    // 胶囊取手（长 0.060 / 掌面 0.055）与整条手臂（上臂 0.048 / 前臂 0.042）——
-    // 用户说的“手的穿模包括手臂”就是前臂从袖口往下钻进裙面那一段。
+    // 判据沿用 GLDX_PEN 的那一条：胶囊表面到裙面采样点的间隙为负时，推该裙骨的 palette。
     //
-    // 推的方向取 `p - q`（从胶囊轴指向布面点），不是水平径向：手在裙锥内时两者
-    // 同向；但手臂垂在裙锥**外**侧时，径向推会把布推向手臂、越推越穿（迭代会发散）。
-    // `p - q` 保证每次把布推到它所在的那一侧之外。
+    // 两类接触，方向不同，分别累加（同一个骨可能同时被两者碰到）：
+    //
+    //   · 手/上臂（0.060 / 0.055 / 0.048）：布在手的**外侧**，沿 p-q（从胶囊轴指向
+    //     布面点）向外推——“手撑开裙子”；
+    //   · 前臂+袖片（0.042，有效半径再 +0.07 m 的袖片余量）：这支 MMD 平片袖比皮肤
+    //     宽约 7 cm。当布面比手臂更靠外（rP > rQ）时，袖片夹在手臂和布之间，必须把
+    //     布**朝髋轴收**（-radial），袖片才会落到布的外侧——这就是用户说的“把裙子
+    //     往里面收”，物理上是手臂把裙子压向身体。布本来就在手臂内侧时仍用 p-q。
     //
     // 两种错误写法都踩过，别重走：
-    //   ① 改 `character.pose` 再蒙皮、不还原：pose 是跨帧状态，下一帧布料解算读到
-    //      被推过的裙骨，一推一拉来回震荡，两次同参数运行差出 218 万字节；
+    //   ① 改 character.pose 再蒙皮、不还原：pose 是跨帧状态，下一帧布料解算读到被推
+    //      过的裙骨，一推一拉来回震荡，两次同参数运行差出 218 万字节；
     //   ② 在蒙皮前推 palette：palette 这时还是上一帧的，推错了输入。
     // 现在顺序是 蒙皮 → 推 palette → 贴地，palette 只在这一帧被消费，无跨帧状态。
     //
-    // 迭代 3 轮：每轮从更新过的 palette 重新量世界矩阵，按剩余深度继续推；
-    // 一轮推不完（布面与胶囊是斜交，位移不完全沿法线），三轮后残差 < 1 mm。
-    //
-    // 世界矩阵由 palette 反推：`palette[i] = model · world_rig · restWorld⁻¹`，
-    // 所以 `palette[i] * restWorld[i]` 就是模型空间的骨骼世界矩阵（与顶点着色器同口径）。
+    // 迭代 3 轮（内收只做 2 轮）：每轮从更新过的 palette 重新量世界矩阵。
+    // 世界矩阵由 palette 反推：palette[i] = model · world_rig · restWorld⁻¹，所以
+    // palette[i] * restWorld[i] 就是模型空间的骨骼世界矩阵（与顶点着色器同口径）。
     if (character.rig.hips >= 0 &&
         !character.chainSurface[static_cast<int>(gldx::RigChainKind::Skirt)].empty() &&
         character.palette.size() == model.restWorld().size()) {
         const auto& sk = character.rig.chains[static_cast<int>(gldx::RigChainKind::Skirt)];
         const auto& samples = character.chainSurface[static_cast<int>(gldx::RigChainKind::Skirt)];
         std::vector<glm::mat4> world(character.palette.size());
+        // 可调旋钮（默认值就是上面注释里的数）。
+        static const float sleeveMargin = [] {
+            const char* e = std::getenv("GLDX_SLEEVEMARGIN");
+            return (e && *e) ? static_cast<float>(std::atof(e)) : 0.07f;
+        }();
+        static const float inPull = [] {
+            const char* e = std::getenv("GLDX_INPULL");
+            return (e && *e) ? static_cast<float>(std::atof(e)) : 0.6f;
+        }();
+        static const float inMax = [] {
+            const char* e = std::getenv("GLDX_INMAX");
+            return (e && *e) ? static_cast<float>(std::atof(e)) : 0.03f;
+        }();
         for (int iter = 0; iter < 3; ++iter) {
             for (std::size_t i = 0; i < world.size(); ++i)
                 world[i] = character.palette[i] * model.restWorld()[i];
             const std::vector<gldx::Capsule> caps = BuildBodyCapsules(character, world);
-            // 有效半径：手胶囊就是手套半径；前臂额外加“袖片余量”。
-            //
-            // 这份资产的袖子是 MMD 的平片袖（白底蓝条），蒙在前臂骨上、比皮肤宽
-            // 7 cm 左右。用 0.042 的皮肤半径去推，布面停在袖筒里，侧视仍能看到
-            // 袖子从裙面穿出来（walk yaw=90°）。上臂的袖片不在这里，不加余量。
-            std::vector<std::pair<int, float>> limbCaps;
+            std::vector<int> handCaps;
+            std::vector<int> sleeveCaps;
             for (std::size_t ci = 0; ci < caps.size(); ++ci) {
                 const float r = caps[ci].radius;
-                if (std::abs(r - 0.060f) < 1e-4f || std::abs(r - 0.055f) < 1e-4f)
-                    limbCaps.emplace_back(static_cast<int>(ci), r);
-                else if (std::abs(r - 0.048f) < 1e-4f)
-                    limbCaps.emplace_back(static_cast<int>(ci), r);
+                if (std::abs(r - 0.060f) < 1e-4f || std::abs(r - 0.055f) < 1e-4f ||
+                    std::abs(r - 0.048f) < 1e-4f)
+                    handCaps.push_back(static_cast<int>(ci));
                 else if (std::abs(r - 0.042f) < 1e-4f)
-                    limbCaps.emplace_back(static_cast<int>(ci), r + 0.07f);
+                    sleeveCaps.push_back(static_cast<int>(ci));
             }
-            if (limbCaps.empty()) break;
-            // 每根裙骨的最深插入：深度 + 该点的推出方向（世界系，单位向量）。
-            std::vector<float> depth(world.size(), 0.0f);
-            std::vector<glm::vec3> dir(world.size(), glm::vec3(0.0f));
+            if (handCaps.empty() && sleeveCaps.empty()) break;
+            const glm::vec3 hipP(world[static_cast<std::size_t>(character.rig.hips)][3]);
+            // 每根裙骨两类推力的合成向量（世界系，米）。
+            std::vector<glm::vec3> push(world.size(), glm::vec3(0.0f));
+            bool pushedAny = false;
+
+            // ---- 手/上臂：沿 p-q 向外 ----
             for (const gldx::SurfaceSample& s : samples) {
                 if (s.joint < 0 || s.joint >= sk.count) continue;
                 const int b = sk.bones[s.joint];
                 if (b < 0 || static_cast<std::size_t>(b) >= world.size()) continue;
-                const glm::vec3 p(world[static_cast<std::size_t>(b)] *
-                                  glm::vec4(s.offset, 1.0f));
-                for (const auto& [ci, effR] : limbCaps) {
+                const std::size_t bi = static_cast<std::size_t>(b);
+                const glm::vec3 p(world[bi] * glm::vec4(s.offset, 1.0f));
+                for (int ci : handCaps) {
                     const gldx::Capsule& c = caps[static_cast<std::size_t>(ci)];
                     const glm::vec3 q = gldx::ClosestPointOnSegment(c.a, c.b, p);
                     const glm::vec3 away = p - q;
                     const float dist = glm::length(away);
-                    const float gap = dist - effR - s.radius;
+                    const float gap = dist - c.radius - s.radius;
                     if (gap < 0.0f && dist > 1e-5f) {
-                        const std::size_t bi = static_cast<std::size_t>(b);
-                        if (-gap > depth[bi]) {
-                            depth[bi] = -gap;
-                            dir[bi] = away / dist;
-                        }
+                        const float amp = std::min(-gap, 0.05f);
+                        const glm::vec3 want = (away / dist) * amp;
+                        if (glm::length(want) > glm::length(push[bi])) push[bi] = want;
                     }
                 }
             }
-            constexpr float kMaxPush = 0.05f;   // 单轮单骨上限，避免把布弹飞
-            bool pushedAny = false;
+
+            // ---- 前臂+袖片：布在外侧时朝髋轴收 ----
+            if (iter < 2) {
+                for (const gldx::SurfaceSample& s : samples) {
+                    if (s.joint < 0 || s.joint >= sk.count) continue;
+                    const int b = sk.bones[s.joint];
+                    if (b < 0 || static_cast<std::size_t>(b) >= world.size()) continue;
+                    const std::size_t bi = static_cast<std::size_t>(b);
+                    const glm::vec3 p(world[bi] * glm::vec4(s.offset, 1.0f));
+                    for (int ci : sleeveCaps) {
+                        const gldx::Capsule& c = caps[static_cast<std::size_t>(ci)];
+                        const glm::vec3 q = gldx::ClosestPointOnSegment(c.a, c.b, p);
+                        const glm::vec3 away = p - q;
+                        const float dist = glm::length(away);
+                        const float gap = dist - (c.radius + sleeveMargin) - s.radius;
+                        if (gap >= 0.0f || dist <= 1e-5f) continue;
+                        const glm::vec3 qh(q.x - hipP.x, 0.0f, q.z - hipP.z);
+                        const glm::vec3 ph(p.x - hipP.x, 0.0f, p.z - hipP.z);
+                        const bool clothOutboard = glm::length(ph) > glm::length(qh) + 0.005f;
+                        glm::vec3 want(0.0f);
+                        if (clothOutboard) {
+                            glm::vec3 toBody(hipP.x - p.x, 0.0f, hipP.z - p.z);
+                            const float tl = glm::length(toBody);
+                            if (tl > 1e-5f)
+                                want = (toBody / tl) * (std::min(-gap, inMax) * inPull);
+                        } else {
+                            want = (away / dist) * std::min(-gap, 0.05f);
+                        }
+                        if (glm::length(want) > glm::length(push[bi])) push[bi] = want;
+                    }
+                }
+            }
+
             for (int i = 0; i < sk.count; ++i) {
                 const int b = sk.bones[i];
                 if (b < 0 || static_cast<std::size_t>(b) >= world.size()) continue;
                 const std::size_t bi = static_cast<std::size_t>(b);
-                const float d = depth[bi];
-                if (d <= 1e-4f || d > 0.15f) continue;   // 量级异常（结算中途）不推
+                if (glm::length(push[bi]) <= 1e-5f) continue;
                 glm::mat4& m = character.palette[bi];
-                const glm::vec3 push = dir[bi] * std::min(d, kMaxPush);
-                m[3][0] += push.x;
-                m[3][1] += push.y;
-                m[3][2] += push.z;
+                m[3][0] += push[bi].x;
+                m[3][1] += push[bi].y;
+                m[3][2] += push[bi].z;
                 pushedAny = true;
             }
             if (!pushedAny) break;
         }
     }
+
     // Ground contact, solved forward from the pose instead of authored by
     // hand: find the lowest of the four sole points *after* posing, then
     // slide the whole character down/up by that amount. The pelvis bob
