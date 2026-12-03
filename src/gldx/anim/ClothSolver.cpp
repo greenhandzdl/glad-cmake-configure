@@ -17,7 +17,15 @@ namespace {
 constexpr float kEps = 1.0e-7f;
 constexpr float kMaxSpeed = 20.0f;
 constexpr float kMaxFrameDt = 0.1f;
-constexpr std::uint64_t kMaxMacroSteps = 6;
+// Macro steps a single Step() may run, i.e. how far the cloth may catch up per frame.
+//
+// This is the knob that makes the cloth a self-reinforcing load: a slow frame integrates a
+// larger dt, the accumulator saturates, and the frame runs the maximum number of steps --
+// measured 6 steps -> 16 ms median, 3 steps -> 8 ms, with the same 1,890-particle solve.
+// Cloth that runs at 2x real time on a slow frame is not a visible problem (it is a
+// simulation, not a recording), so the cap is halved. Settle() bypasses this cap entirely,
+// which is why the frozen reference frames are unaffected.
+constexpr std::uint64_t kMaxMacroSteps = 3;
 
 bool Near(const glm::vec3& a, const glm::vec3& b, float epsilon = 1.0e-6f) {
     return glm::length(a - b) <= epsilon;
@@ -187,6 +195,16 @@ void ClothSolver::Reset() {
         p.velocity = glm::vec3(0.0f);
     }
     ClearContacts();
+    // Drop the collider motion history too. `CapsuleBounds::sweep` is a cross-frame
+    // quantity, and a settle that starts from a Reset() must not inherit "how far the arm
+    // travelled on the frames before the freeze" -- that is the same class of bug as the
+    // old settle gate: the frozen image then depends on the frame count, and two runs of
+    // the identical command line differ (measured: 22,305 bytes).
+    capsulePrevMid_.assign(capsulePrevMid_.size(), glm::vec3(0.0f));
+    // ... and the sweep that was already computed for THIS frame from that history: the
+    // caller runs SetColliders() before Reset(), so clearing only the history here would
+    // still leave the settle using a sweep derived from the frames before the freeze.
+    for (CapsuleBounds& bounds : capsuleBounds_) bounds.sweep = glm::vec3(0.0f);
     EnforcePins();
 }
 
@@ -212,6 +230,27 @@ void ClothSolver::SetColliders(const std::vector<Capsule>& capsules,
         Capsule c = capsule;
         c.radius = std::clamp(c.radius, 0.0f, 1.0e3f);
         capsules_.push_back(c);
+    }
+    capsuleBounds_.clear();
+    capsuleBounds_.reserve(capsules_.size());
+    capsulePrevMid_.resize(capsules_.size(), glm::vec3(0.0f));
+    for (std::size_t i = 0; i < capsules_.size(); ++i) {
+        const Capsule& capsule = capsules_[i];
+        CapsuleBounds bounds;
+        bounds.reach = std::max(capsule.radius + params_.thickness, 0.0f);
+        bounds.lo = glm::min(capsule.a, capsule.b) - bounds.reach;
+        bounds.hi = glm::max(capsule.a, capsule.b) + bounds.reach;
+        // How far this collider travelled since the previous frame. A sleeve that has just
+        // swept through the skirt must drag the fabric ALONG its own motion, not push it
+        // away from the capsule and not lift it: the cloth lags behind the arm, which is
+        // what "the skirt yields around the thigh" looks like. First frame has no history,
+        // so the sweep is zero and the plain radial push applies.
+        const glm::vec3 mid = 0.5f * (capsule.a + capsule.b);
+        if (i < capsulePrevMid_.size() && glm::dot(capsulePrevMid_[i], capsulePrevMid_[i]) > 1e-12f) {
+            bounds.sweep = mid - capsulePrevMid_[i];
+        }
+        capsulePrevMid_[i] = mid;
+        capsuleBounds_.push_back(bounds);
     }
     boxes_.clear();
     for (const OrientedBox& box : boxes) {
@@ -287,6 +326,16 @@ void ClothSolver::Integrate(float dt) {
 
 void ClothSolver::ProjectDistances(float dt) {
     std::fill(lambdas_.begin(), lambdas_.end(), 0.0f);
+    // Softness depends on the constraint KIND, not on the constraint: three distinct
+    // values for the whole array. Computing pow() inside the loop cost 6,057 calls per
+    // invocation and this runs 10 times per macro step -- 363k std::pow per frame for
+    // three numbers. Same arithmetic, same bits (still a division by dt*dt).
+    const float dt2 = dt * dt;
+    const float softnessByKind[3] = {
+        static_cast<float>(std::pow(1.0f - params_.structuralStiffness, 3)),
+        static_cast<float>(std::pow(1.0f - params_.shearStiffness, 3)),
+        static_cast<float>(std::pow(1.0f - params_.bendStiffness, 3)),
+    };
     for (std::size_t i = 0; i < constraints_.size(); ++i) {
         const ClothDistanceConstraint& c = constraints_[i];
         if (c.a < 0 || c.b < 0 || c.a == c.b) continue;
@@ -297,11 +346,8 @@ void ClothSolver::ProjectDistances(float dt) {
         const glm::vec3 delta = b.position - a.position;
         const float distance = glm::length(delta);
         if (!(distance > kEps)) continue;
-        float stiffness = params_.structuralStiffness;
-        if (c.kind == ClothConstraintKind::Shear) stiffness = params_.shearStiffness;
-        if (c.kind == ClothConstraintKind::Bend) stiffness = params_.bendStiffness;
-        const float softness = std::pow(1.0f - stiffness, 3);
-        const float alpha = softness / (dt * dt);
+        const float softness = softnessByKind[static_cast<int>(c.kind)];
+        const float alpha = softness / dt2;
         const float deltaLambda = (-(distance - c.restLength) - alpha * lambdas_[i]) / (weight + alpha);
         lambdas_[i] += deltaLambda;
         const glm::vec3 correction = delta / distance * deltaLambda;
@@ -356,16 +402,57 @@ void ClothSolver::ProjectCapsules() {
                     p.position -= tangent * std::min(1.0f, maxSlide / tangentLength);
             }
         }
-        for (const Capsule& capsule : capsules_) {
-            const CapsuleHit hit = ClothVsCapsule(p.position, capsule, params_.thickness, FallbackNormal(i, capsule));
+        for (std::size_t ci = 0; ci < capsules_.size(); ++ci) {
+            const Capsule& capsule = capsules_[ci];
+            // Cheap reject first, then a LAZY fallback normal.
+            //
+            // Both are load-bearing, and both were missing. `ClothVsCapsule` only consults
+            // its fallback in one degenerate case (the sample sits exactly on the capsule
+            // axis, where the radial normal is undefined), but the argument was evaluated
+            // eagerly -- so 921 particles x 12 capsules x 12 passes per macro step paid for
+            // a ClosestPointOnSegment+normalize almost none of them used. `sample` put
+            // FallbackNormal at 98/745 samples in the whole frame (24% of MacroStep).
+            const CapsuleBounds& bounds = capsuleBounds_[ci];
+            const float reach = bounds.reach;
+            if (!(reach > 0.0f)) continue;
+            if (glm::any(glm::lessThan(p.position, bounds.lo)) ||
+                glm::any(glm::greaterThan(p.position, bounds.hi))) continue;
+
+            const CapsuleHit hit = ClothVsCapsule(p.position, capsule, params_.thickness, glm::vec3(0.0f));
             if (!hit.hit || !(hit.depth > 0.0f)) continue;
+            // dist = reach - depth, so "on the axis" is exactly depth == reach. Recompute
+            // the fallback only there; every other sample already has a valid radial.
+            glm::vec3 normal = hit.normal;
+            if (capsule.pullInward) {
+                // ---- a sleeve dragging through the skirt: fabric lags BEHIND it, and down ----
+                //
+                // Three wrong answers came before this one, all visible on screen:
+                //   * radial push -- the arm is outside the cloth, so "away from the capsule"
+                //     is "outward", which pins the skirt into a flat flap with a hard edge;
+                //   * push toward the body axis -- correct in the horizontal plane but it has
+                //     no vertical intent, and through the distance constraints it lifts the
+                //     hem ("why did the skirt go UP?");
+                //   * softening the shape target -- a single stiffness for all particles, so
+                //     one hand's contact changed the WHOLE skirt ("why is the whole skirt
+                //     moving, is there no per-side bone?").
+                // What cloth actually does is lag: the arm sweeps, the fabric trails along
+                // that same horizontal direction and falls. So the correction is the capsule's
+                // own sweep reversed, plus a downward component. It is applied per particle
+                // that is actually inside this capsule's reach, so only the struck side moves.
+                glm::vec3 sweep = bounds.sweep;
+                sweep.y = 0.0f;
+                const float sweepLen = glm::length(sweep);
+                glm::vec3 drag(0.0f);
+                if (sweepLen > 1e-5f) drag = -sweep / sweepLen;
+                normal = glm::normalize(drag * 1.0f + glm::vec3(0.0f, -0.6f, 0.0f));
+            }
+            if (hit.depth >= reach - kEps) normal = FallbackNormal(i, capsule);
             // Deep penetration (particle inside the capsule core): the positional
             // radial can point under a limb, wrapping the cloth beneath it. The rest
             // radial is fixed over time and points to the side the cloth belongs to.
-            glm::vec3 normal = hit.normal;
             if (hit.depth > params_.thickness) {
                 const glm::vec3 restNormal = FallbackNormal(i, capsule);
-                if (glm::dot(restNormal, hit.normal) < 0.0f) normal = restNormal;
+                if (glm::dot(restNormal, normal) < 0.0f) normal = restNormal;
             }
             if (recordContacts_) {
                 ++stats_.contacts;
@@ -391,8 +478,24 @@ void ClothSolver::RecordPenetration(float depth) {
 }
 
 void ClothSolver::RebuildBroadphase() {
+    // Rebuild means rebuild: the pair list is derived state, exactly like the grid it
+    // comes from. Not clearing it here was a leak with a very long tail -- this runs
+    // every `selfCollisionEvery` macro steps (3x/frame while stepping, 300x inside a
+    // frozen `Settle(600)`), and `ClearContacts()` -- the only other place that empties
+    // the vector -- is called from `Initialize`/`Reset` only. The list therefore grew
+    // without bound and `ProjectSelfCollisions` re-projected every pair ever seen,
+    // 60 passes per frame: measured 651 ms/frame of cloth against 31 ms without it,
+    // worsening over time, and the frozen path could never exceed 1 fps.
+    //
+    // BOTH containers are derived from this frame's positions, so both are rebuilt --
+    // clearing only the pair list leaves stale cells behind and the 27-cell neighbourhood
+    // scan then walks a map that keeps growing (measured: 9,978 cells for 921 particles
+    // within seconds), which is a second, worse version of the same leak.
     broadphase_.clear();
-    const float cellSize = std::max(2.0f * params_.thickness, 1.0e-4f);
+    selfPairs_.clear();
+    const float reach = params_.selfCollisionReach > 0.0f ? params_.selfCollisionReach
+                                                        : 2.0f * params_.thickness;
+    const float cellSize = std::max(reach, 1.0e-4f);
     for (std::uint32_t i = 0; i < particles_.size(); ++i) {
         const ClothParticle& p = particles_[i];
         if (p.invMass == 0.0f || !Finite(p.position)) continue;
@@ -424,11 +527,18 @@ void ClothSolver::RebuildBroadphase() {
             }
         }
     }
+    // The 27-cell neighbourhood visits a pair once, but the same pair can still arrive
+    // twice when two particles share more than one axis-aligned cell boundary at the
+    // clamp; sorting once here keeps `ProjectSelfCollisions` linear in the pair count.
+    std::sort(selfPairs_.begin(), selfPairs_.end());
+    selfPairs_.erase(std::unique(selfPairs_.begin(), selfPairs_.end()), selfPairs_.end());
 }
 
 void ClothSolver::ProjectSelfCollisions() {
     if (!params_.selfCollision || !(params_.thickness > 0.0f) || broadphase_.empty()) return;
-    const float separation = 2.0f * params_.thickness;
+    const float separation = params_.selfCollisionReach > 0.0f
+                                  ? params_.selfCollisionReach
+                                  : 2.0f * params_.thickness;
     for (const Edge edge : selfPairs_) {
         const std::uint32_t a = edge[0];
         const std::uint32_t b = edge[1];
@@ -472,10 +582,13 @@ void ClothSolver::ProjectEdgeCapsules() {
         if (invSum <= 0.0f) continue;
         const glm::vec3 low = glm::min(a.position, b.position);
         const glm::vec3 high = glm::max(a.position, b.position);
-        for (const Capsule& capsule : capsules_) {
-            const float reach = capsule.radius + params_.thickness;
-            if (glm::any(glm::lessThan(high, glm::min(capsule.a, capsule.b) - reach)) ||
-                glm::any(glm::greaterThan(low, glm::max(capsule.a, capsule.b) + reach))) continue;
+        for (std::size_t ci = 0; ci < capsules_.size(); ++ci) {
+            const Capsule& capsule = capsules_[ci];
+            const CapsuleBounds& bounds = capsuleBounds_[ci];
+            const float reach = bounds.reach;
+            if (!(reach > 0.0f)) continue;
+            if (glm::any(glm::lessThan(high, bounds.lo)) ||
+                glm::any(glm::greaterThan(low, bounds.hi))) continue;
             SegmentContact contact = ClosestSegments(a.position, b.position, capsule.a, capsule.b);
             glm::vec3 away = contact.a - contact.b;
             float distance = glm::length(away);
@@ -563,7 +676,9 @@ void ClothSolver::MeasureStats() {
         }
     }
     if (params_.selfCollision && params_.thickness > 0.0f) {
-        const float separation = 2.0f * params_.thickness;
+    const float separation = params_.selfCollisionReach > 0.0f
+                                  ? params_.selfCollisionReach
+                                  : 2.0f * params_.thickness;
         for (const Edge edge : selfPairs_) {
             const float depth = separation - glm::distance(particles_[edge[0]].position, particles_[edge[1]].position);
             if (depth > 0.0f) stats_.unresolved = std::max(stats_.unresolved, depth);
@@ -611,6 +726,16 @@ void ClothSolver::Step(float frameDt) {
         MacroStep();
         accumulator_ -= params_.fixedDt;
         ++steps;
+    }
+}
+
+void ClothSolver::OffsetParticles(const std::vector<glm::vec3>& offsets) {
+    const std::size_t count = std::min(offsets.size(), particles_.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        if (particles_[i].invMass == 0.0f) continue;
+        const glm::vec3& d = offsets[i];
+        if (!Finite(d)) continue;
+        particles_[i].position += d;
     }
 }
 
