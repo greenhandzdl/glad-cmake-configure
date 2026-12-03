@@ -11,6 +11,7 @@
 import gldx;
 
 #include "ClothStage.h"
+#include "ParticleCloth.h"
 
 namespace anim {
 
@@ -90,7 +91,10 @@ void RunSecondaryMotion(Character& character, View& view, const gldx::RiggedMode
                     const auto kind = static_cast<gldx::RigChainKind>(ci);
                     if (!character.rig.hasChain(kind)) continue;
                     // 裙摆由粒子布接管时，角度链不再解算它。
-                    if (character.particleCloth && kind == gldx::RigChainKind::Skirt) continue;
+                    if (character.particleCloth && ParticleClothActive(view) &&
+                        kind == gldx::RigChainKind::Skirt) {
+                        continue;
+                    }
                     if (std::getenv("GLDX_NO_SECONDARY")) continue;   // A/B switch
                     character.chainSolvers[ci].SetClock(static_cast<float>(view.clock));
                     character.chainSolvers[ci].Solve(
@@ -138,7 +142,10 @@ void RunSecondaryMotion(Character& character, View& view, const gldx::RiggedMode
         for (int ci = 0; ci < gldx::RigChainKindCount; ++ci) {
             const auto kind = static_cast<gldx::RigChainKind>(ci);
             if (!character.rig.hasChain(kind)) continue;
-            if (character.particleCloth && kind == gldx::RigChainKind::Skirt) continue;
+            if (character.particleCloth && ParticleClothActive(view) &&
+                        kind == gldx::RigChainKind::Skirt) {
+                        continue;
+                    }
             if (std::getenv("GLDX_NO_SECONDARY")) continue;   // A/B switch
             // 呼吸相位跟着动画时钟走，不跟帧数走（见 ChainSolver::SetClock）。
             character.chainSolvers[ci].SetClock(static_cast<float>(view.clock));

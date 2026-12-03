@@ -264,6 +264,42 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
                              data.skeleton.bones()[best].name.c_str(), bestN);
         }
     }
+    // ---- limb samples for the arm collider (and their bind-space vertices) ----
+    //
+    // Collected BEFORE Upload, which moves the vertex data into GPU objects. The arm collider
+    // is rebuilt per frame by skinning exactly these vertices, so it cannot disagree with the
+    // silhouette that is drawn.
+    for (int sd = 0; sd < gldx::kRigSides; ++sd) {
+        character.handSamples[sd].clear();
+        character.forearmSamples[sd].clear();
+    }
+    character.limbVertices.assign(data.meshes.size(), {});
+    for (std::uint32_t mi = 0; mi < data.meshes.size(); ++mi) {
+        const auto& mesh = data.meshes[mi];
+        character.limbVertices[mi] = mesh.vertices;
+        for (std::uint32_t vi = 0; vi < mesh.vertices.size(); ++vi) {
+            const auto& v = mesh.vertices[vi];
+            int dominant = -1;
+            float best = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                if (v.boneWeight[k] > best) {
+                    best = v.boneWeight[k];
+                    dominant = static_cast<int>(v.boneIndex[k]);
+                }
+            }
+            for (int sd = 0; sd < gldx::kRigSides; ++sd) {
+                if (dominant == character.rig.hand[sd] &&
+                    character.handSamples[sd].size() < 256) {
+                    character.handSamples[sd].emplace_back(mi, vi);
+                }
+                if (dominant == character.rig.armLow[sd] &&
+                    character.forearmSamples[sd].size() < 256) {
+                    character.forearmSamples[sd].emplace_back(mi, vi);
+                }
+            }
+        }
+    }
+
     ExtractParticleCloth(character, data, character.particleClothRequested);
     character.model.Upload(std::move(data), &character.rig, character.dynamicClothMeshes);
     const gldx::RiggedModel& model = character.model;
@@ -278,7 +314,6 @@ void UploadCharacter(Character& character, gldx::LoadedSkinnedModelData&& data,
     // orientation is pure value math and could be set any time before the first
     // draw, but this is the one place that has a RigProfile to give it.
     character.model.SetOrientation(character.rig.side, character.rig.up, character.rig.forward);
-
 
     // ---- collect MMD twist bones that hang directly under the upper arm ----
     //

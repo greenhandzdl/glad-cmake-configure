@@ -196,19 +196,64 @@ struct Character {
         std::vector<gldx::SkinnedVertex> original;
         std::vector<gldx::SkinnedVertex> drawn;
         gldx::ClothPatchBinding binding;
+        // Skirt-bone weight per entry of binding.renderVertices, in 0..1.
+        //
+        // The selection threshold is 0.05, so the simulated set ends abruptly inside a
+        // mesh that continues past it: the vertices just below the threshold keep being
+        // skinned while their neighbours follow the cloth, and the seam between the two
+        // representations is a tear. Blending by this weight turns that step into a
+        // ramp -- vertices at w ~= 0.05 are almost entirely skinned, which is exactly
+        // what the vertex just outside the set does.
+        std::vector<float> skirtWeight;
+        // Position-welded render-mesh adjacency, built once from the original index buffer.
+        //
+        // MMD meshes are often a triangle soup (each triangle owns its vertices), so index
+        // adjacency alone is not a surface. These edges join coincident bind positions first,
+        // which makes a Laplacian smoothing pass meaningful across a real seam.
+        std::vector<std::vector<std::uint32_t>> renderNeighbors;
     };
     bool particleCloth = false;
     bool particleClothRequested = true;
     bool clothSettled = false;
+    // Has the frozen instant already been settled? A frozen clock feeds the solver the
+    // same input every frame, so re-running the 600-step settle each frame cannot change
+    // the answer -- it only costs 0.6 s/frame (measured: the frozen path never exceeded
+    // 1 fps because of it). Cleared whenever the clock starts moving again.
+    bool clothSettleDone = false;
     std::unique_ptr<gldx::ClothSolver> clothSolver;
     std::vector<ClothMeshState> clothMeshes;
     std::vector<std::uint32_t> dynamicClothMeshes;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> clothParticleSamples;
+    // Scratch: per-particle normals rebuilt each frame for the draw path. A member so the
+    // per-frame assignment does not allocate (921 entries).
+    std::vector<glm::vec3> clothParticleNormals;
+    // Which skirt PANEL each cloth particle belongs to (index into the skirt chain's root
+    // bones, i.e. one entry per 3-joint strand). The rig has 24 skirt bones = 8 panels x 3,
+    // and the whole point of panels is that a collision on one side moves THAT side: a
+    // single global field cannot express that, which is why the arm-avoidance pass below is
+    // organised per panel.
+    std::vector<std::uint32_t> clothPanelOf;
+    std::uint32_t clothPanelCount = 0;
 std::vector<std::uint32_t> clothPins;
 std::vector<std::pair<std::uint32_t, std::uint32_t>> clothPinSamples;
     glm::mat4 clothShapeBindRoot{1.0f};
     bool clothShapeValid = false;
     gldx::ClothProxySet sleeveBindProxies;
+    // Sampled limb vertices, per side: (mesh index, vertex index) of vertices whose DOMINANT
+    // bone is the hand / forearm. The arm collider is rebuilt from these every frame by
+    // skinning them with the current palette.
+    //
+    // Why not the fitted proxies: `FitSleeveProxy` multiplies vertices by `unitScale` to get
+    // metres, but `PosedSleeveProxies` then transforms the result with
+    // `world[bone] * inverse(restWorld[bone])`, which expects RIG-space coordinates. That double
+    // scaling produced capsules with a 4-5 mm radius whose endpoints sat metres away from the
+    // hand -- which is why every penetration probe reported zero contacts while the glove was
+    // visibly inside the skirt.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> handSamples[gldx::kRigSides];
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> forearmSamples[gldx::kRigSides];
+    // Bind-space copy of every mesh's vertices, kept so the arm collider can skin limb
+    // vertices it does not own (cloth meshes keep their own copy in ClothMeshState).
+    std::vector<std::vector<gldx::SkinnedVertex>> limbVertices;
     glm::vec2 clothAvoidance{0.0f};
 
     // Seconds since the previous secondary-motion step, already clamped. Kept separate
